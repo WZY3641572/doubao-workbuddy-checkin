@@ -68,7 +68,7 @@ def _jwt_uid(token):
 
 
 class ConsoleHandler(BaseHTTPRequestHandler):
-    server_version = "CheckinConsole/2.0"
+    server_version = "CheckinConsole/%s" % config.APP_VERSION
 
     # ------------------------------------------------------------------ utils
     def log_message(self, fmt, *args):

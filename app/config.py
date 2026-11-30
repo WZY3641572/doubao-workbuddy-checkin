@@ -15,6 +15,8 @@ _PASSWORD_SALT_RAW = os.environ.get("CHECKIN_PASSWORD_SALT", "checkin-console-st
 PASSWORD_SALT = _PASSWORD_SALT_RAW.encode("utf-8")
 PBKDF2_ROUNDS = 120000
 
+APP_VERSION = "2.1.0"
+
 # 会话：空闲超时 30 分钟，绝对超时 12 小时
 SESSION_IDLE = 30 * 60
 SESSION_ABSOLUTE = 12 * 3600
@@ -45,7 +47,9 @@ SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-    "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    # 控制台页面脚本以内联方式内嵌，script-src 需放行 unsafe-inline；
+    # 页面渲染均经 esc() 转义，不拼接用户可控 HTML。
+    "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
                               "img-src 'self' data:; frame-ancestors 'none'",
-    "Strict-Transport-Security": "max-age=31536000",
+    # HSTS 仅应在 HTTPS 下由反向代理下发；纯 HTTP 直连时不发送，避免浏览器强制升级到不可用的 HTTPS。
 }
