@@ -1,0 +1,116 @@
+# doubao-workbuddy-checkin
+
+自托管的每日签到控制台，支持 **豆包（Doubao）** 与 **WorkBuddy / CodeBuddy** 两类账号的定时签到、额度查询与集中管理；自带 Web 后台、操作审计日志与基础安全基线。纯 Python 标准库实现（凭证加密可选 `pycrypto`），可一键部署到 Linux 服务器。
+
+> 本项目仅用于管理你本人有权操作的账号；请遵守对应平台的服务条款，勿用于批量注册、养号或绕过风控。
+
+## 功能特性
+
+- **Web 控制台**：账号添加 / 编辑 / 停用 / 删除、手动签到、批量签到、签到日志与审计记录查看。
+- **两种账号接入方式**
+  - 授权登录（WorkBuddy）：设备授权流程，官方页面完成手机号验证码 / 密码 / 扫码登录后，后台自动轮询并保存访问令牌，无需粘贴 Cookie。
+  - Cookie / 令牌导入：豆包粘贴浏览器 Cookie 串；WorkBuddy 粘贴令牌 JSON、Bearer 令牌，或对接既有已登录部署。
+- **定时签到**：crontab 每天 09:10 / 14:10 / 20:10 自动执行全部启用账号。
+- **安全基线**：口令 PBKDF2 哈希、登录失败锁定、会话超时与注销、CSRF 防护、安全响应头、凭证静态加密存储、敏感信息脱敏回显、操作审计。
+- **多账号**：SQLite 存储，可同时管理多个豆包 / WorkBuddy 账号。
+
+## 环境要求
+
+- Linux 服务器，Python 3.6+（无第三方运行时依赖）
+- 可选：`pycrypto`（凭证 AES 加密；未安装时回退 Base64，仅建议本地自测）
+- `systemd`、`crontab`、`ufw`（部署脚本使用，缺失项可手工补齐）
+
+## 一键部署
+
+```bash
+# 克隆后进入目录
+cd doubao-workbuddy-checkin
+
+# root 运行，通过环境变量设置初始管理员密码
+sudo CHECKIN_ADMIN_PASSWORD='你的强密码（≥12位，含大小写/数字/符号）' ./deploy.sh
+```
+
+部署完成后访问 `http://服务器IP:8910`，使用环境变量中设置的管理员账号密码登录；未设置时默认账号 `admin`、初始口令 `changeme-on-first-login`，**首次登录后请立即在页面右上角修改密码**。
+
+可选部署变量：
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CHECKIN_APP_DIR` | `/opt/checkin` | 安装目录 |
+| `CHECKIN_PORT` | `8910` | 控制台监听端口 |
+| `CHECKIN_ADMIN_USER` | `admin` | 管理员账号 |
+| `CHECKIN_ADMIN_PASSWORD` | `changeme-on-first-login` | 初始管理员口令 |
+| `CHECKIN_PASSWORD_SALT` | 内置静态值 | 口令哈希盐值，生产环境建议自定义 |
+
+## 手动部署（不使用脚本）
+
+```bash
+sudo mkdir -p /opt/checkin/data
+sudo cp -r app/. /opt/checkin/
+sudo chmod 700 /opt/checkin/data
+
+# 编写 /etc/checkin-console.env
+# CHECKIN_ADMIN_USER=admin
+# CHECKIN_ADMIN_PASSWORD=强密码
+# CHECKIN_PORT=8910
+
+# systemd 服务单元参考 deploy.sh 中的 [Service] 段，然后：
+sudo systemctl daemon-reload
+sudo systemctl enable --now checkin-console.service
+
+# 定时任务（按需调整时间）
+# 10 9,14,20 * * * /usr/bin/python3 /opt/checkin/cli_runner.py >> /opt/checkin/data/cron.log 2>&1
+```
+
+## 使用说明
+
+### 添加账号
+
+- **授权登录（WorkBuddy）**：选择平台与备注 → 生成授权链接 → 在打开的官方页面完成登录 → 控制台自动轮询，成功后令牌加密入库。授权链接 10 分钟有效。
+- **Cookie / 令牌导入**
+  - 豆包：浏览器登录 `https://www.doubao.com/chat/`，F12 → 网络，任选一条发往 `doubao.com` 的请求，复制 Request Headers 中的完整 Cookie 串粘贴保存。
+  - WorkBuddy：粘贴令牌 JSON（`accessToken` / `refreshToken` / `expiresAt` / `uid`）或单个 Bearer `accessToken`。
+- 保存成功后粘贴框自动清空，页面只展示脱敏前缀，不明文回显凭证。
+
+### 日志与审计
+
+- **签到日志**：每次签到的时间、状态、结果摘要、额度与回执明细。
+- **操作审计**：登录成败、账号增删改 / 启停、手动 / 批量签到、授权登录、修改密码、注销，记录时间、用户、来源 IP、动作与结果。
+
+### 后台管理
+
+- 右上角「修改密码」：需校验原口令；新口令长度 ≥12，须包含大小写字母、数字与符号，且不能与旧口令相同。
+- 账号可随时停用（不删除凭证）或删除（连同历史记录一并清除）。
+
+## 目录结构
+
+```
+doubao-workbuddy-checkin/
+├── app/
+│   ├── server.py        # Web 控制台：会话、CSRF、账号管理、授权登录、审计查询、改密
+│   ├── store.py         # SQLite 封装：账号 / 记录 / 审计 / 用户 / 授权状态
+│   ├── runners.py       # 平台适配器：豆包 Cookie 签到、WorkBuddy 令牌签到 / 上游调度
+│   ├── crypto.py        # 凭证 AES-256-CBC + HMAC 加解密
+│   ├── config.py        # 端口、口令策略、会话超时、锁定阈值、安全响应头
+│   └── cli_runner.py    # 定时任务入口：遍历启用账号执行签到并落库
+├── deploy.sh            # 一键部署脚本
+├── requirements.txt     # 可选依赖说明
+└── README.md
+```
+
+## 安全基线与边界
+
+已落地：口令哈希与策略、失败锁定、会话超时 / 注销、CSRF、安全响应头、凭证加密存储、目录与文件权限收敛、操作审计、输入校验与脱敏。
+
+尚未内置、需按部署环境补齐：
+
+- **传输加密（HTTPS）**：当前为 HTTP 直连；生产环境应绑定域名或申请 IP 证书，由 Nginx 反代启用 TLS。
+- **双因素认证**：管理员登录可再接 TOTP / 动态口令。
+- **审计留存与备份**：审计与数据库需按 ≥6 个月策略归档，并配置定期备份。
+- 等保 / 合规认证须由具备资质的第三方机构现场测评，本项目仅提供工程基线。
+
+## 常见问题
+
+- **豆包查询正常但领取被风控拦截**：部分环境下领取接口要求平台前端 SDK 签名，服务端纯 HTTP 重放可能被风控码拦截；以实际平台策略为准。
+- **WorkBuddy 令牌过期**：有 `refreshToken` 时自动续期；刷新失败需重新走授权登录。
+- **豆包不支持授权登录**：豆包 Web 登录受前端签名保护，当前只能通过 Cookie 导入。

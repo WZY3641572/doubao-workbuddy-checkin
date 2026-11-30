@@ -1,0 +1,4 @@
+# 核心功能仅依赖 Python 3.6+ 标准库，无需第三方包即可运行。
+# 凭证静态加密（AES-256-CBC + HMAC）需要 pycrypto；未安装时回退为 Base64 编码，
+# 仅适合本地自测，不建议在生产环境使用回退模式。
+pycrypto>=2.6.1; python_version < "3.7"
