@@ -476,6 +476,28 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 sess.wheel(float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("dy", 0)))
             elif kind == "text":
                 sess.text(str(ev.get("value", "")))
+            elif kind == "submit_phone":
+                phone = "".join(ch for ch in str(ev.get("value", "")) if ch.isdigit())[:11]
+                if len(phone) != 11:
+                    self.send_json({"ok": False, "error": "请输入 11 位手机号"}, 400)
+                    return
+                res = sess.submit_phone(phone)
+                if res == "no-input":
+                    self.send_json({"ok": False, "error": "页面上没找到手机号输入框，请刷新页面重试"}, 400)
+                    return
+                self.send_json({"ok": True, "page": res})
+                return
+            elif kind == "submit_code":
+                code = "".join(ch for ch in str(ev.get("value", "")) if ch.isalnum())[:8]
+                if not code:
+                    self.send_json({"ok": False, "error": "请输入短信验证码"}, 400)
+                    return
+                res = sess.submit_code(code)
+                if res == "no-input":
+                    self.send_json({"ok": False, "error": "页面上没找到验证码输入框，请在画面中手动填写"}, 400)
+                    return
+                self.send_json({"ok": True, "page": res})
+                return
             elif kind == "key":
                 sess.key(str(ev.get("name", "Enter")))
             elif kind == "reload":
@@ -816,14 +838,20 @@ summary{cursor:pointer;color:#7fd8e6;font-size:12.5px}
   <div class="steps">① 在下方页面输入手机号　② 勾选「已阅读并同意」后点「下一步 / 获取验证码」　③ 填写短信验证码　④ 登录成功自动保存。<b>也可扫码登录；滑块等安全验证同样在这里完成。</b></div>
   <div class="stage"><img id="bwImg" alt="官方登录页"><div class="loading" id="bwLoading">正在启动浏览器…</div></div>
   <div class="row">
-    <input id="bwText" placeholder="要填入页面的内容（手机号 / 验证码），回车即发送" style="flex:1;min-width:240px">
-    <button class="btn ghost" id="bwSend">填入页面</button>
-    <button class="btn ghost" id="bwBack">退格</button>
-    <button class="btn ghost" id="bwReload">刷新页面</button>
+    <input id="bwPhone" placeholder="手机号（11 位）" maxlength="11" style="width:180px">
+    <button class="btn" id="bwPhoneSend">① 填入并获取验证码</button>
+    <input id="bwCode" placeholder="短信验证码" maxlength="8" style="width:130px">
+    <button class="btn" id="bwCodeSend">② 提交验证码登录</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <input id="bwText" placeholder="也可以逐字填入页面（回车即发送）" style="flex:1;min-width:220px">
+    <button class="btn ghost sm" id="bwSend">填入</button>
+    <button class="btn ghost sm" id="bwBack">退格</button>
+    <button class="btn ghost sm" id="bwReload">刷新页面</button>
   </div>
   <div class="row" style="margin-top:10px">
     <input id="bwLabel" placeholder="账号备注名，如 豆包-小号" style="width:220px">
-    <button class="btn" id="bwFinish">保存并完成</button>
+    <button class="btn primary" id="bwFinish">保存并完成</button>
     <span class="msg" id="bwMsg"></span>
   </div>
   <div class="bwstat" id="bwStatus"></div>
@@ -952,7 +980,8 @@ var bwEl={
   modal:document.getElementById('bwModal'),img:document.getElementById('bwImg'),
   loading:document.getElementById('bwLoading'),status:document.getElementById('bwStatus'),
   msg:document.getElementById('bwMsg'),label:document.getElementById('bwLabel'),
-  text:document.getElementById('bwText')
+  text:document.getElementById('bwText'),phone:document.getElementById('bwPhone'),
+  code:document.getElementById('bwCode')
 };
 
 function bwToast(m,ok){bwEl.msg.style.color=ok?'#8bf0c2':'#ffa8b4';bwEl.msg.textContent=m}
@@ -1037,6 +1066,35 @@ bwEl.text.addEventListener('keydown',function(e){
 });
 document.getElementById('bwBack').onclick=function(){bwInput({type:'key',name:'Backspace'})};
 document.getElementById('bwReload').onclick=function(){bwInput({type:'reload'});bwLoadFrame()};
+
+document.getElementById('bwPhoneSend').onclick=async function(){
+  var ph=(bwEl.phone.value||'').replace(/\D/g,'');
+  if(ph.length!==11){bwToast('请输入 11 位手机号',false);bwEl.phone.focus();return}
+  bwToast('正在填入手机号并请求验证码…',true);
+  try{
+    var j=await api('/api/login/browser/input',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({sid:bw.sid,event:{type:'submit_phone',value:ph}})});
+    bwToast(j.page&&j.page.indexOf('ok')===0?'已提交，等待官方下发短信验证码':'页面回应: '+(j.page||''),true);
+    bwLoadFrame();
+  }catch(e){bwToast(e.message+'（也可以直接在画面里手动操作）',false)}
+};
+document.getElementById('bwCodeSend').onclick=async function(){
+  var cd=(bwEl.code.value||'').replace(/[^0-9a-zA-Z]/g,'');
+  if(!cd){bwToast('请输入短信验证码',false);bwEl.code.focus();return}
+  bwToast('正在提交验证码…',true);
+  try{
+    var j=await api('/api/login/browser/input',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({sid:bw.sid,event:{type:'submit_code',value:cd}})});
+    bwToast('已提交验证码，登录成功后会自动保存',true);
+    bwLoadFrame();
+  }catch(e){bwToast(e.message+'（也可以直接在画面里手动填写）',false)}
+};
+[bwEl.phone,bwEl.code].forEach(function(el){
+  el.addEventListener('keydown',function(e){
+    if(e.key==='Enter'){e.preventDefault();
+      document.getElementById(el===bwEl.phone?'bwPhoneSend':'bwCodeSend').click();}
+  });
+});
 
 async function bwFinish(auto){
   if(!bw.sid)return;

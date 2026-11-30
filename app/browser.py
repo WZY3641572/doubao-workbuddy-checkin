@@ -356,6 +356,60 @@ class Session(object):
         except Exception:
             pass
 
+    # ------------------------------------------------------------ 官方页内操作
+    def js(self, expr, timeout_ms=8000):
+        res = self.ws.call("Runtime.evaluate", {"expression": expr, "returnByValue": True},
+                           timeout_ms=timeout_ms)
+        return res.get("result", {}).get("value")
+
+    _JS_HELP = (
+        "function vis(e){var r=e.getBoundingClientRect();return r.width>1&&r.height>1&&"
+        "getComputedStyle(e).visibility!=='hidden'}"
+        "function setv(e,v){var d=Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype,'value');"
+        "e.focus();d.set.call(e,v);e.dispatchEvent(new Event('input',{bubbles:true}));"
+        "e.dispatchEvent(new Event('change',{bubbles:true}))}"
+    )
+
+    def submit_phone(self, phone):
+        """把手机号填进官方页并点「下一步 / 获取验证码」，验证码由官方页下发。"""
+        expr = (
+            "(function(){%s;"
+            "var ins=[].slice.call(document.querySelectorAll('input')).filter(vis);"
+            "if(!ins.length)return 'no-input';"
+            "setv(ins[0],%s);"
+            "var cb=[].slice.call(document.querySelectorAll('input[type=checkbox]')).filter(vis);"
+            "if(cb.length&&!cb[0].checked)cb[0].click();"
+            "var bs=[].slice.call(document.querySelectorAll('button')).filter(vis);"
+            "for(var i=0;i<bs.length;i++){var t=(bs[i].textContent||'').replace(/\\s+/g,'');"
+            "if(t.indexOf('下一步')>=0||t.indexOf('获取验证码')>=0||t.indexOf('发送验证码')>=0){"
+            "if(bs[i].disabled)return 'disabled:'+t;bs[i].click();"
+            "setTimeout(function(){var a=[].slice.call(document.querySelectorAll('button')).filter(vis);"
+            "for(var k=0;k<a.length;k++){var x=(a[k].textContent||'').replace(/\\s+/g,'');"
+            "if(x==='同意'){a[k].click();break;}}},700);"
+            "return 'ok:'+t}}return 'no-button'})()"
+        ) % (self._JS_HELP, json.dumps(phone))
+        return self.js(expr)
+
+    def submit_code(self, code):
+        """把短信验证码填进官方页并提交登录。"""
+        expr = (
+            "(function(){%s;"
+            "var ins=[].slice.call(document.querySelectorAll('input')).filter(vis);"
+            "if(!ins.length)return 'no-input';"
+            "var tgt=null;"
+            "ins.forEach(function(e){var h=(e.placeholder||'')+(e.name||'')+(e.className||'');"
+            "if(/验证码|code/i.test(h)&&!tgt)tgt=e;});"
+            "if(!tgt){ins.forEach(function(e){if(!e.value)tgt=e})}"
+            "if(!tgt)tgt=ins[0];"
+            "setv(tgt,%s);"
+            "var bs=[].slice.call(document.querySelectorAll('button')).filter(vis);"
+            "for(var i=0;i<bs.length;i++){var t=(bs[i].textContent||'').replace(/\\s+/g,'');"
+            "if(t==='登录'||t==='登录/注册'||t.indexOf('立即登录')>=0){"
+            "if(!bs[i].disabled)bs[i].click();return 'ok:'+t}}"
+            "return 'filled'})()"
+        ) % (self._JS_HELP, json.dumps(code))
+        return self.js(expr)
+
     def key(self, name):
         codes = {"Backspace": 8, "Enter": 13, "Tab": 9, "ArrowLeft": 37, "ArrowRight": 39,
                  "ArrowUp": 38, "ArrowDown": 40, "Escape": 27}
