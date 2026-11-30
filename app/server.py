@@ -929,7 +929,7 @@ async function loadAccounts(){
   sel.innerHTML='<option value="">全部账号</option>';
   accounts.forEach(function(a){
     var tr=document.createElement('tr');
-    var st=a.last_status||'-';
+    var st=a.last_status||'未签到';
     tr.innerHTML='<td class="mono">#'+a.id+'</td><td>'+platName(a.platform)+'</td><td>'+esc(a.label)+'</td>'
       +'<td class="mono">'+esc(methodName(a.method))+'</td>'
       +'<td><span class="tag '+tagCls(a.last_status)+'">'+esc(st)+'</span></td>'
@@ -952,6 +952,9 @@ async function loadAccounts(){
     var last=accounts.filter(function(x){return x.last_run_at}).sort(function(a,b){return b.last_run_at-a.last_run_at})[0];
     document.getElementById('stLast').textContent=last?fmtTs(last.last_run_at).replace(/^\\d{4}\\//,''):'-';
     document.getElementById('stLastS').textContent=last?(platName(last.platform)+' · '+(last.last_status||'-')):'尚无记录';
+  }else{
+    document.getElementById('stLast').textContent='-';
+    document.getElementById('stLastS').textContent='尚无记录';
   }
 }
 
@@ -988,6 +991,7 @@ async function loadAudit(){
 }
 
 async function act(a,id){
+  id=Number(id);
   if(a==='delete'&&!confirm('确认删除该账号及其日志？'))return;
   if(a==='update'){openEdit(id);return}
   try{
@@ -1008,7 +1012,9 @@ async function act(a,id){
 
 var ed={id:null};
 function openEdit(id){
-  var cur=accounts.filter(function(x){return x.id===id})[0];if(!cur)return;
+  id=Number(id);
+  var cur=accounts.filter(function(x){return x.id===id})[0];
+  if(!cur){toast('账号列表已变化，请刷新页面后重试',false);return}
   ed.id=id;
   document.getElementById('edWho').textContent='#'+cur.id+' · '+platName(cur.platform)+' · '+cur.label;
   document.getElementById('edLabel').value=cur.label||'';
@@ -1018,6 +1024,11 @@ function openEdit(id){
   document.getElementById('edLabel').focus();
 }
 document.getElementById('edCancel').onclick=function(){document.getElementById('editModal').classList.remove('show')};
+['edLabel','edNote'].forEach(function(k){
+  document.getElementById(k).addEventListener('keydown',function(e){
+    if(e.key==='Enter'){e.preventDefault();document.getElementById('edSave').click()}
+  });
+});
 document.getElementById('edSave').onclick=async function(){
   if(!ed.id)return;
   var label=document.getElementById('edLabel').value.trim();
