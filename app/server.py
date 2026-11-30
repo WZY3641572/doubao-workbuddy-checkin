@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Web 控制台：账号管理、OAuth 授权登录、签到调度、审计日志、后台改密。
+"""Web 控制台：账号管理、官方页面手机号登录、签到调度、审计日志、后台改密。
 
 Python 3.6 标准库实现；等保三级基线措施：口令策略、失败锁定、会话超时、
 CSRF 防护、安全响应头、操作审计、凭证静态加密、敏感信息脱敏回显。
@@ -13,6 +13,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import browser
 import config
 import store
 import runners
@@ -34,6 +35,7 @@ def mask_credential(acc):
         info["cookie_len"] = len(ck)
         m = re.search(r"sessionid(?:_ss)?=([^;]{1,6})", ck)
         info["sessionid_prefix"] = m.group(1) if m else ""
+        info["phone_tail"] = c.get("phone_tail", "")
     else:
         if c.get("source") == "upstream":
             info["source"] = "upstream"
@@ -150,16 +152,21 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    @property
+    def browsers(self):
+        return getattr(self.server, "browser", None)
+
     # ------------------------------------------------------------------ GET
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        q = urllib.parse.parse_qs(parsed.query)
 
         if path == "/login":
             if self._session()[1]:
                 self.redirect("/")
             else:
-                self._send(200, LOGIN_HTML)
+                self._send(200, LOGIN_HTML.replace("__VER__", config.APP_VERSION))
             return
         if path == "/logout":
             sid, _ = self._session()
@@ -173,21 +180,23 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         if path == "/":
             _, sess = self._session()
-            html = DASHBOARD_HTML.replace("__CSRF__", sess["csrf"])
+            html = DASHBOARD_HTML.replace("__CSRF__", sess["csrf"]).replace("__VER__", config.APP_VERSION)
             self._send(200, html)
         elif path == "/api/accounts":
             self.send_json({"ok": True, "accounts": [mask_credential(a) for a in store.list_accounts()]})
         elif path == "/api/runs":
-            q = urllib.parse.parse_qs(parsed.query)
             aid = q.get("account_id", [None])[0]
             runs = store.list_runs(int(aid) if aid else None, limit=200)
             self.send_json({"ok": True, "runs": runs})
         elif path == "/api/audit":
             self.send_json({"ok": True, "audit": store.list_audit(limit=200)})
         elif path == "/api/auth/poll":
-            q = urllib.parse.parse_qs(parsed.query)
             state = q.get("state", [""])[0]
             self._poll_oauth(state)
+        elif path == "/api/login/browser/frame":
+            self._browser_frame(q.get("sid", [""])[0])
+        elif path == "/api/login/browser/status":
+            self._browser_status(q.get("sid", [""])[0])
         else:
             self.send_json({"ok": False, "error": "not found"}, 404)
 
@@ -267,6 +276,19 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             self._change_password(body)
             return
 
+        if path == "/api/login/browser/start":
+            self._browser_start(body)
+            return
+        if path == "/api/login/browser/input":
+            self._browser_input(body)
+            return
+        if path == "/api/login/browser/finish":
+            self._browser_finish(body)
+            return
+        if path == "/api/login/browser/close":
+            self._browser_close(body)
+            return
+
         self.send_json({"ok": False, "error": "not found"}, 404)
 
     # ------------------------------------------------------------- login/auth
@@ -335,7 +357,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         platform = str(body.get("platform", ""))
         label = str(body.get("label", "")).strip() or "未命名-WorkBuddy"
         if platform != "workbuddy":
-            self.send_json({"ok": False, "error": "当前仅 WorkBuddy 支持授权登录；豆包请使用 Cookie 导入"}, 400)
+            self.send_json({"ok": False, "error": "当前仅 WorkBuddy 支持授权链接；豆包请使用手机号登录"}, 400)
             return
         state_resp = runners.http_request(
             "POST", runners.WB_AUTH + "/v2/plugin/auth/state?platform=CLI", {}, {})
@@ -380,6 +402,130 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         store.audit(config.ADMIN_USER, self.client_ip(), "oauth_done", rec["label"], "ok", uid)
         self.send_json({"ok": True, "status": "done", "account_id": aid})
 
+    # ------------------------------------------------- 手机号 / 扫码 登录
+    def _browser_start(self, body):
+        mgr = self.browsers
+        if not config.BROWSER_ENABLED or mgr is None:
+            self.send_json({"ok": False, "error": "服务器未启用页面登录功能"}, 503)
+            return
+        if not mgr.available():
+            self.send_json({"ok": False,
+                            "error": "服务器未安装 Chromium，请先在服务器执行 tools/install-browser.sh"}, 503)
+            return
+        platform = str(body.get("platform", "doubao"))
+        if platform not in ("doubao",):
+            self.send_json({"ok": False, "error": "当前仅豆包支持手机号登录"}, 400)
+            return
+        label = str(body.get("label", "")).strip() or "豆包-手机号登录"
+        try:
+            res = mgr.start(platform, label)
+        except browser.BrowserError as e:
+            store.audit(config.ADMIN_USER, self.client_ip(), "browser_start", label, "fail", str(e))
+            self.send_json({"ok": False, "error": str(e)}, 500)
+            return
+        store.audit(config.ADMIN_USER, self.client_ip(), "browser_start", label, "ok", res["sid"][:8])
+        self.send_json({"ok": True, "sid": res["sid"], "width": 780, "height": 560})
+
+    def _browser_frame(self, sid):
+        if not sid:
+            self._send(400, "缺少会话", "text/plain; charset=utf-8")
+            return
+        try:
+            sess = self.browsers.get(sid)
+            data = sess.screenshot()
+        except browser.BrowserError as e:
+            self._send(410, str(e), "text/plain; charset=utf-8")
+            return
+        except Exception as e:
+            self._send(500, "截图失败: %s" % e, "text/plain; charset=utf-8")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in config.SECURITY_HEADERS.items():
+            if k == "Content-Security-Policy":
+                continue
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _browser_status(self, sid):
+        try:
+            sess = self.browsers.get(sid)
+        except browser.BrowserError as e:
+            self.send_json({"ok": False, "error": str(e)}, 404)
+            return
+        url, title = sess.info()
+        logged = bool(sess.login_cookie_header())
+        self.send_json({"ok": True, "url": url, "title": title, "logged_in": logged,
+                        "ready": sess.ready(), "age": int(time.time() - sess.created)})
+
+    def _browser_input(self, body):
+        sid = str(body.get("sid", ""))
+        ev = body.get("event") or {}
+        try:
+            sess = self.browsers.get(sid)
+            kind = ev.get("type")
+            if kind == "click":
+                sess.click(float(ev.get("x", 0)), float(ev.get("y", 0)))
+            elif kind == "drag":
+                sess.drag(float(ev.get("x1", 0)), float(ev.get("y1", 0)),
+                          float(ev.get("x2", 0)), float(ev.get("y2", 0)))
+            elif kind == "wheel":
+                sess.wheel(float(ev.get("x", 0)), float(ev.get("y", 0)), float(ev.get("dy", 0)))
+            elif kind == "text":
+                sess.text(str(ev.get("value", "")))
+            elif kind == "key":
+                sess.key(str(ev.get("name", "Enter")))
+            elif kind == "reload":
+                sess.navigate(sess.url or "https://accounts.doubao.com/")
+            else:
+                self.send_json({"ok": False, "error": "未知操作"}, 400)
+                return
+        except browser.BrowserError as e:
+            self.send_json({"ok": False, "error": str(e)}, 400)
+            return
+        self.send_json({"ok": True})
+
+    def _browser_finish(self, body):
+        sid = str(body.get("sid", ""))
+        label = str(body.get("label", "")).strip()
+        note = str(body.get("note", ""))[:200]
+        try:
+            sess = self.browsers.get(sid)
+        except browser.BrowserError as e:
+            self.send_json({"ok": False, "error": str(e)}, 404)
+            return
+        cookie = sess.login_cookie_header()
+        if not cookie:
+            self.send_json({"ok": False, "error": "尚未检测到登录完成，请先在页面里完成手机号验证码登录"}, 400)
+            return
+        if sess.platform == "doubao" and "www.doubao.com" not in (sess.url or ""):
+            # 登录页在 accounts 域，先去主站让 .doubao.com 的 sessionid 真正落地再采集
+            try:
+                sess.navigate("https://www.doubao.com/chat/")
+                time.sleep(4)
+            except Exception:
+                pass
+            cookie = sess.login_cookie_header() or cookie
+        if len(label) > 64:
+            self.send_json({"ok": False, "error": "备注名过长（≤64 字符）"}, 400)
+            return
+        label = label or sess.label or "豆包-手机号登录"
+        cred = {"cookie": cookie, "login": "sms-browser", "captured_at": int(time.time())}
+        aid = store.add_account("doubao", label, "sms", cred, note or "手机号验证码登录")
+        store.audit(config.ADMIN_USER, self.client_ip(), "account_add", "账号#%d %s" % (aid, label),
+                     "ok", "doubao/sms")
+        self.browsers.close(sid)
+        self.send_json({"ok": True, "id": aid, "label": label})
+
+    def _browser_close(self, body):
+        sid = str(body.get("sid", ""))
+        if self.browsers:
+            self.browsers.close(sid)
+        self.send_json({"ok": True})
+
     # ------------------------------------------------------------- add account
     def _add_account(self, body):
         platform = str(body.get("platform", ""))
@@ -393,6 +539,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             return
         if len(label) > 64:
             self.send_json({"ok": False, "error": "备注名过长（≤64 字符）"}, 400)
+            return
 
         credential = {}
         if platform == "doubao":
@@ -434,243 +581,526 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
 
 LOGIN_HTML = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>签到控制台 · 登录</title><style>
-body{font-family:-apple-system,"Microsoft YaHei",sans-serif;background:#f2f4f8;margin:0;display:flex;align-items:center;justify-content:center;height:100vh}
-.card{background:#fff;padding:32px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,.08);width:320px}
-h1{font-size:18px;margin:0 0 20px}
-input{width:100%;padding:10px;margin:8px 0;border:1px solid #d9dce3;border-radius:8px;box-sizing:border-box}
-button{width:100%;padding:11px;border:0;border-radius:8px;background:#3370ff;color:#fff;font-size:15px;cursor:pointer;margin-top:12px}
-.err{color:#d83931;font-size:13px;margin-top:10px;min-height:18px}</style></head>
-<body><div class="card"><h1>自动签到控制台</h1>
-<form id="f"><input name="username" placeholder="账号" autocomplete="username">
-<input name="password" type="password" placeholder="密码" autocomplete="current-password">
-<button type="submit">登录</button><div class="err" id="err"></div></form></div>
+*{box-sizing:border-box}
+:root{--bg:#05080c;--panel:#0d141d;--line:#1b2836;--text:#dfe8f2;--dim:#8fa0b5;--accent:#22d3ee;--bad:#ff7186}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;overflow:hidden}
+body:before{content:"";position:fixed;inset:-40%;background:
+ radial-gradient(circle at 18% 22%,rgba(34,211,238,.13),transparent 42%),
+ radial-gradient(circle at 82% 78%,rgba(14,165,183,.10),transparent 46%),
+ linear-gradient(rgba(34,211,238,.035) 1px,transparent 1px),
+ linear-gradient(90deg,rgba(34,211,238,.035) 1px,transparent 1px);
+ background-size:auto,auto,42px 42px,42px 42px;transform:rotate(0deg);pointer-events:none}
+.card{position:relative;width:372px;background:linear-gradient(180deg,#101a25,#0b121a);border:1px solid var(--line);border-radius:16px;padding:30px 28px 22px;box-shadow:0 24px 60px rgba(0,0,0,.55)}
+.brand{display:flex;align-items:center;gap:9px;font-size:11px;letter-spacing:.16em;color:var(--accent);font-weight:600}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+h1{font-size:20px;margin:16px 0 6px;font-weight:650}
+.sub{font-size:12.5px;color:var(--dim);margin:0 0 22px}
+label{display:block;font-size:12px;color:var(--dim);margin:14px 0 6px}
+input{width:100%;padding:11px 12px;background:#080e15;border:1px solid #1e2d3d;border-radius:9px;color:var(--text);font-size:14px;outline:none}
+input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(34,211,238,.12)}
+button{width:100%;margin-top:22px;padding:11px;border:0;border-radius:9px;background:linear-gradient(135deg,#22d3ee,#0ea5b7);color:#04141a;font-size:14px;font-weight:700;letter-spacing:.04em;cursor:pointer}
+button:hover{filter:brightness(1.06)}
+.err{color:var(--bad);font-size:12.5px;min-height:18px;margin-top:10px}
+.foot{margin-top:18px;padding-top:14px;border-top:1px solid #16212c;font-size:11px;color:#5d6b7d;display:flex;justify-content:space-between}
+</style></head><body>
+<div class="card">
+<div class="brand"><span class="dot"></span>CHECKIN CONSOLE</div>
+<h1>登录签到控制台</h1>
+<p class="sub">自动签到 · 审计留痕 · 自托管</p>
+<form id="f">
+<label>账号</label><input name="username" autocomplete="username" placeholder="admin">
+<label>密码</label><input name="password" type="password" autocomplete="current-password" placeholder="请输入密码">
+<button type="submit">进入控制台</button>
+<div class="err" id="err"></div>
+</form>
+<div class="foot"><span>v__VER__</span><span>仅限授权管理员</span></div>
+</div>
 <script>
-document.getElementById('f').onsubmit=async e=>{e.preventDefault();
-const b={username:f.username.value,password:f.password.value};
-const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
-if(r.ok){location.href='/'}else{const j=await r.json().catch(()=>({}));err.textContent=j.error||'登录失败'}};
+var f=document.getElementById('f'),err=document.getElementById('err');
+f.onsubmit=async function(e){e.preventDefault();err.textContent='';
+var b={username:f.username.value,password:f.password.value};
+var r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+if(r.ok){location.href='/'}else{var j=await r.json().catch(function(){return{}});err.textContent=j.error||'登录失败'}};
 </script></body></html>"""
 
+
 DASHBOARD_HTML = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
-<title>自动签到控制台</title><style>
-:root{--blue:#3370ff;--bg:#f2f4f8;--line:#e5e8ef}
-body{font-family:-apple-system,"Microsoft YaHei",sans-serif;background:var(--bg);margin:0;color:#1f2329}
-header{background:#fff;padding:14px 24px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line)}
-header b{font-size:16px}
-.wrap{max-width:1100px;margin:20px auto;padding:0 16px}
-.card{background:#fff;border-radius:12px;padding:20px;margin-bottom:20px;box-shadow:0 1px 4px rgba(0,0,0,.05)}
-h2{font-size:15px;margin:0 0 14px}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
-input,select,textarea{padding:9px 10px;border:1px solid #d9dce3;border-radius:8px;font-size:14px;box-sizing:border-box}
-textarea{width:100%;min-height:90px;font-family:monospace}
-button{padding:9px 16px;border:0;border-radius:8px;background:var(--blue);color:#fff;font-size:14px;cursor:pointer}
-button.ghost{background:#fff;color:var(--blue);border:1px solid var(--blue)}
-button.danger{background:#fff;color:#d83931;border:1px solid #d83931}
-table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{padding:10px 8px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
-.tag{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px}
-.ok{background:#e8f7ee;color:#16a34a}.bad{background:#fdecea;color:#d83931}.muted{background:#f0f1f5;color:#646a73}
-.mono{font-family:monospace;font-size:12px;color:#646a73}
-.detail{white-space:pre-wrap;background:#f7f8fa;border-radius:8px;padding:10px;font-size:12px;margin-top:6px}
-.mt{margin-top:12px}.right{margin-left:auto}
-.tabs{display:flex;gap:8px;margin-bottom:14px}
-.tab{padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:#fff;cursor:pointer;font-size:14px}
-.tab.active{background:var(--blue);color:#fff;border-color:var(--blue)}
-.hint{background:#f7f8fa;border-left:3px solid var(--blue);padding:10px 12px;border-radius:0 8px 8px 0;font-size:13px;color:#4a4f57;margin:10px 0}
-details{margin:8px 0}summary{cursor:pointer;font-size:13px;color:var(--blue)}
-.modal{position:fixed;inset:0;background:rgba(0,0,0,.35);display:none;align-items:center;justify-content:center}
-.modal.show{display:flex}.box{background:#fff;border-radius:12px;padding:24px;width:340px}
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>签到控制台</title><style>
+*{box-sizing:border-box}
+:root{--bg:#05080c;--bg2:#080d13;--panel:#0d141d;--panel2:#111a25;--line:#1b2836;--line2:#233345;
+--text:#dfe8f2;--dim:#8fa0b5;--mute:#61718a;--accent:#22d3ee;--accent2:#0ea5b7;
+--ok:#3ddc97;--bad:#ff7186;--warn:#f5c451}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;font-size:14px}
+a{color:inherit;text-decoration:none}
+button{font-family:inherit}
+.sidebar{position:fixed;left:0;top:0;bottom:0;width:228px;background:linear-gradient(180deg,#0a1219,#070c11);border-right:1px solid var(--line);padding:22px 16px;display:flex;flex-direction:column}
+.brand{display:flex;align-items:center;gap:9px;padding:0 6px 20px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 12px var(--accent)}
+.brand b{font-size:14px;letter-spacing:.04em}
+.brand .v{font-size:10px;color:var(--mute);border:1px solid var(--line);border-radius:6px;padding:1px 5px;margin-left:auto}
+.nav{display:flex;flex-direction:column;gap:3px;margin-top:6px}
+.nav a{display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:9px;font-size:13px;color:var(--dim);border:1px solid transparent;cursor:pointer}
+.nav a:hover{background:#0e1822;color:var(--text)}
+.nav a.active{background:linear-gradient(90deg,rgba(34,211,238,.14),rgba(34,211,238,.02));border-color:rgba(34,211,238,.28);color:#d7f7ff}
+.nav i{width:6px;height:6px;border-radius:2px;background:#2b3d4f;display:inline-block}
+.nav a.active i{background:var(--accent);box-shadow:0 0 8px var(--accent)}
+.side-foot{margin-top:auto;border-top:1px solid var(--line);padding-top:14px;font-size:12px;color:var(--mute)}
+.side-foot .u{display:flex;align-items:center;gap:8px;color:var(--dim);margin-bottom:10px}
+.avatar{width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,#22d3ee,#0e7490);display:flex;align-items:center;justify-content:center;font-size:12px;color:#04141a;font-weight:700}
+.main{margin-left:228px;padding:26px 30px 60px}
+.top{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:20px}
+.top h1{margin:0;font-size:22px;font-weight:650;letter-spacing:.01em}
+.top p{margin:6px 0 0;color:var(--mute);font-size:12.5px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:18px}
+.stat{background:linear-gradient(180deg,#101a24,#0b121a);border:1px solid var(--line);border-radius:13px;padding:15px 16px}
+.stat .k{font-size:11.5px;color:var(--mute);letter-spacing:.06em}
+.stat .n{font-size:26px;font-weight:650;margin-top:8px;font-variant-numeric:tabular-nums}
+.stat .s{font-size:11.5px;color:var(--dim);margin-top:5px}
+.stat.c1{border-color:rgba(34,211,238,.3)}.stat.c1 .n{color:#8ee9f7}
+.stat.c2 .n{color:var(--ok)}.stat.c3 .n{color:var(--bad)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px;margin-bottom:18px}
+.card h2{font-size:14.5px;margin:0 0 14px;font-weight:600;letter-spacing:.02em}
+.card h2 em{font-style:normal;color:var(--mute);font-weight:400;font-size:12px;margin-left:8px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.between{justify-content:space-between}
+.right{margin-left:auto}
+input,select,textarea{background:#080e15;border:1px solid #1e2d3d;color:var(--text);border-radius:9px;padding:9px 11px;font-size:13px;outline:none;font-family:inherit}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(34,211,238,.1)}
+textarea{width:100%;min-height:86px;font-family:ui-monospace,Consolas,monospace;font-size:12.5px}
+select{min-width:120px}
+.btn{padding:9px 15px;border:1px solid transparent;border-radius:9px;background:linear-gradient(135deg,#22d3ee,#0ea5b7);color:#04141a;font-size:13px;font-weight:650;cursor:pointer}
+.btn:hover{filter:brightness(1.07)}
+.btn.ghost{background:#0e1822;border-color:var(--line2);color:var(--dim);font-weight:500}
+.btn.ghost:hover{color:var(--text);border-color:#2d4256}
+.btn.danger{background:#150d10;border-color:#5b2430;color:#ff8b9a}
+.btn.sm{padding:5px 10px;font-size:12px;border-radius:7px}
+.tabs{display:flex;gap:6px;background:#0a1219;border:1px solid var(--line);border-radius:11px;padding:4px;margin-bottom:14px;width:fit-content}
+.tab{padding:7px 14px;border-radius:8px;font-size:12.5px;color:var(--dim);cursor:pointer;border:0;background:transparent}
+.tab.active{background:rgba(34,211,238,.13);color:#a9f0fb;box-shadow:inset 0 0 0 1px rgba(34,211,238,.3)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{padding:10px 9px;text-align:left;border-bottom:1px solid #131f2a;vertical-align:middle}
+th{color:var(--mute);font-weight:500;font-size:11.5px;letter-spacing:.05em;text-transform:uppercase}
+tbody tr:hover{background:#0b141d}
+.tag{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:11.5px;border:1px solid transparent;white-space:nowrap}
+.tag:before{content:"";width:5px;height:5px;border-radius:50%}
+.tag.ok{background:rgba(61,220,151,.1);border-color:rgba(61,220,151,.28);color:#8bf0c2}
+.tag.ok:before{background:var(--ok)}
+.tag.bad{background:rgba(255,113,134,.1);border-color:rgba(255,113,134,.28);color:#ffa8b4}
+.tag.bad:before{background:var(--bad)}
+.tag.muted{background:#101a24;border-color:#22303f;color:var(--mute)}
+.tag.muted:before{background:#3a4a5c}
+.mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--dim)}
+.hint{background:#0a1219;border-left:2px solid var(--accent);border-radius:0 9px 9px 0;padding:10px 13px;font-size:12.5px;color:#9fb0c3;line-height:1.7;margin:10px 0}
+details{margin:8px 0}
+summary{cursor:pointer;color:#7fd8e6;font-size:12.5px}
+.detail{white-space:pre-wrap;background:#070c11;border:1px solid #14202b;border-radius:8px;padding:9px;font-size:11.5px;color:var(--mute);margin-top:4px;max-height:120px;overflow:auto}
+.empty{color:var(--mute);font-size:12.5px;padding:18px 4px}
+.modal{position:fixed;inset:0;background:rgba(2,5,8,.72);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:24px;z-index:50}
+.modal.show{display:flex}
+.box{background:linear-gradient(180deg,#101a24,#0b121a);border:1px solid var(--line2);border-radius:16px;padding:22px;width:380px;max-height:92vh;overflow:auto;box-shadow:0 30px 80px rgba(0,0,0,.6)}
+.box.wide{width:min(980px,94vw)}
+.steps{font-size:12px;color:var(--mute);line-height:1.8;margin-bottom:10px}
+.steps b{color:#9fe9f4;font-weight:600}
+.stage{position:relative;background:#04070a;border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:10px 0}
+.stage img{display:block;margin:0 auto;max-width:100%;max-height:calc(80vh - 170px);width:auto;height:auto;cursor:crosshair;user-select:none}
+.loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#04070a;color:#61718a;font-size:12.5px}
+.bwstat{font-size:11.5px;color:var(--mute);margin-top:8px;font-family:ui-monospace,Consolas,monospace;min-height:16px;word-break:break-all}
+.msg{font-size:12.5px;margin-top:8px;min-height:18px}
+.modal-foot{display:flex;gap:10px;margin-top:14px}
 </style></head><body>
-<header><b>自动签到控制台</b><div class="row">
-<button class="ghost" id="btnPwd">修改密码</button>
-<a class="ghost" href="/logout" style="font-size:13px;text-decoration:none">退出登录</a></div></header>
-<div class="wrap">
 
-<div class="card">
-<h2>添加账号</h2>
-<div class="tabs">
-<div class="tab active" data-tab="oauth">授权登录（手机号 / 验证码）</div>
-<div class="tab" data-tab="cookie">Cookie / 令牌导入</div>
-</div>
-
-<div id="pane-oauth">
-<div class="row">
-<select id="oaPlatform"><option value="workbuddy">WorkBuddy / CodeBuddy</option></select>
-<input id="oaLabel" placeholder="备注名，如 WorkBuddy-主号">
-</div>
-<div class="hint">流程：点击「生成授权链接」→ 在弹出的官方登录页面选择手机号验证码（或其他方式）完成登录 → 本页自动轮询并保存登录态，<b>无需粘贴 Cookie</b>。豆包官方 Web 登录受前端签名保护，暂不支持此方式，请用 Cookie 导入。</div>
-<div class="row mt"><button id="oaStart">生成授权链接</button><span id="oaMsg" class="mono"></span></div>
-<div id="oaLink" class="hint" style="display:none"></div>
+<div class="sidebar">
+  <div class="brand"><span class="dot"></span><b>签到控制台</b><span class="v">v__VER__</span></div>
+  <div class="nav">
+    <a class="active" data-sec="sec-overview"><i></i>概览</a>
+    <a data-sec="sec-connect"><i></i>账号接入</a>
+    <a data-sec="sec-logs"><i></i>签到日志</a>
+    <a data-sec="sec-audit"><i></i>操作审计</a>
+  </div>
+  <div class="side-foot">
+    <div class="u"><span class="avatar">A</span><span>admin</span></div>
+    <div class="row"><button class="btn ghost sm" id="btnPwd">修改密码</button><button class="btn ghost sm" id="btnOut">退出</button></div>
+  </div>
 </div>
 
-<div id="pane-cookie" style="display:none">
-<div class="row">
-<select id="ckPlatform"><option value="doubao">豆包</option><option value="workbuddy">WorkBuddy / CodeBuddy</option></select>
-<select id="ckMethod"><option value="cookie">Cookie 串</option><option value="token">令牌 JSON / Bearer</option><option value="upstream">复用服务器既有 WorkBuddy 凭证</option></select>
-<input id="ckLabel" placeholder="备注名，如 豆包-主号">
-</div>
-<div class="mt"><textarea id="ckCred" placeholder="豆包：粘贴浏览器完整 Cookie 串；WorkBuddy：粘贴令牌 JSON 或 accessToken"></textarea></div>
-<div class="hint">保存成功后输入框将自动清空；凭证仅加密保存在服务器，列表只展示脱敏前缀，不会回显明文。</div>
-<details><summary>豆包：如何获取 Cookie</summary>
-<div class="hint">1. Chrome/Edge 打开 https://www.doubao.com/chat/ 并登录；2. 按 F12 → 「网络 Network」；3. 刷新页面，任选一条发往 doubao.com 的请求，在 Request Headers 中复制完整 Cookie 整串；4. 粘贴到上方保存。</div></details>
-<details><summary>WorkBuddy：令牌从哪里来</summary>
-<div class="hint">推荐用上方「授权登录」自动获取；手动粘贴时填 accessToken / refreshToken 的 JSON，或直接粘贴 Bearer accessToken。</div></details>
-<div class="row mt"><button id="ckSave">保存账号</button><span id="ckMsg" class="mono"></span></div>
-</div>
-</div>
+<div class="main">
+  <div class="top" id="sec-overview">
+    <div><h1>签到概览</h1><p>账号签到状态、额度与最近执行结果</p></div>
+    <div class="row"><button class="btn" id="runAll">全部立即签到</button></div>
+  </div>
 
-<div class="card">
-<div class="row"><h2>账号列表</h2><button class="right" id="runAll">全部立即签到</button></div>
-<table><thead><tr><th>ID</th><th>平台</th><th>备注</th><th>接入方式</th><th>最近状态</th><th>最近结果</th><th>最近时间</th><th>操作</th></tr></thead>
-<tbody id="accBody"></tbody></table>
-</div>
+  <div class="grid">
+    <div class="stat c1"><div class="k">账号总数</div><div class="n" id="stTotal">0</div><div class="s" id="stEnabled">启用 0</div></div>
+    <div class="stat c2"><div class="k">今日成功</div><div class="n" id="stOk">0</div><div class="s">最近 24 小时</div></div>
+    <div class="stat c3"><div class="k">今日失败</div><div class="n" id="stBad">0</div><div class="s">需要关注</div></div>
+    <div class="stat"><div class="k">最近执行</div><div class="n" style="font-size:15px" id="stLast">-</div><div class="s" id="stLastS">尚无记录</div></div>
+  </div>
 
-<div class="card">
-<div class="row"><h2>签到日志</h2><select id="logFilter"><option value="">全部账号</option></select></div>
-<table><thead><tr><th>时间</th><th>状态</th><th>结果</th><th>额度</th><th>详情</th></tr></thead>
-<tbody id="runBody"></tbody></table>
-</div>
+  <div class="card" id="sec-connect">
+    <h2>添加账号<em>手机号验证码 / 授权链接 / 手工导入</em></h2>
+    <div class="tabs">
+      <button class="tab active" data-tab="phone">手机号登录（推荐）</button>
+      <button class="tab" data-tab="oauth">WorkBuddy 授权</button>
+      <button class="tab" data-tab="cookie">Cookie / 令牌导入</button>
+    </div>
 
-<div class="card">
-<h2>操作审计</h2>
-<table><thead><tr><th>时间</th><th>用户</th><th>来源 IP</th><th>动作</th><th>对象</th><th>结果</th></tr></thead>
-<tbody id="auditBody"></tbody></table>
-</div>
+    <div id="pane-phone">
+      <div class="hint">在控制台内直接打开<b>官方登录页</b>：输入手机号 → 点「下一步 / 获取验证码」→ 填写收到的短信验证码 → 登录成功后自动保存会话，无需再手工复制 Cookie。</div>
+      <div class="row mt">
+        <input id="phLabel" placeholder="备注名，如 豆包-小号" style="width:240px">
+        <button class="btn" id="phStart">打开登录页</button>
+        <span class="mono" id="phMsg"></span>
+      </div>
+    </div>
+
+    <div id="pane-oauth" style="display:none">
+      <div class="hint">生成官方授权链接 → 在新窗口完成 WorkBuddy 登录 → 本页自动轮询并保存登录态。</div>
+      <div class="row mt">
+        <input id="oaLabel" placeholder="备注名，如 WorkBuddy-主号" style="width:240px">
+        <button class="btn" id="oaStart">生成授权链接</button>
+        <span class="mono" id="oaMsg"></span>
+      </div>
+      <div id="oaLink" class="hint" style="display:none"></div>
+    </div>
+
+    <div id="pane-cookie" style="display:none">
+      <div class="row">
+        <select id="ckPlatform"><option value="doubao">豆包</option><option value="workbuddy">WorkBuddy / CodeBuddy</option></select>
+        <select id="ckMethod"><option value="cookie">Cookie 串</option><option value="token">令牌 JSON / Bearer</option><option value="upstream">复用服务器既有凭证</option></select>
+        <input id="ckLabel" placeholder="备注名" style="width:200px">
+      </div>
+      <div style="margin-top:10px"><textarea id="ckCred" placeholder="豆包：粘贴浏览器完整 Cookie 串；WorkBuddy：粘贴令牌 JSON 或 accessToken"></textarea></div>
+      <div class="hint">凭证仅加密保存在服务器，列表只展示脱敏前缀，不会回显明文。</div>
+      <details><summary>豆包 Cookie 从哪里来</summary>
+        <div class="hint">Chrome/Edge 打开 doubao.com 并登录 → F12 网络面板 → 任选一条发往 doubao.com 的请求 → 复制完整 Cookie。</div>
+      </details>
+      <div class="row mt"><button class="btn" id="ckSave">保存账号</button><span class="mono" id="ckMsg"></span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row between"><h2 style="margin:0">账号列表<em>凭证脱敏展示</em></h2></div>
+    <table style="margin-top:12px"><thead><tr><th>ID</th><th>平台</th><th>备注</th><th>接入方式</th><th>最近状态</th><th>最近结果</th><th>最近时间</th><th style="text-align:right">操作</th></tr></thead>
+    <tbody id="accBody"></tbody></table>
+    <div class="empty" id="accEmpty" style="display:none">还没有账号，先在上面添加一个。</div>
+  </div>
+
+  <div class="card" id="sec-logs">
+    <div class="row between"><h2 style="margin:0">签到日志<em>最近 200 条</em></h2><select id="logFilter"><option value="">全部账号</option></select></div>
+    <table style="margin-top:12px"><thead><tr><th>时间</th><th>状态</th><th>结果</th><th>额度</th><th>详情</th></tr></thead>
+    <tbody id="runBody"></tbody></table>
+  </div>
+
+  <div class="card" id="sec-audit">
+    <h2>操作审计<em>登录、改密、账号与签到操作</em></h2>
+    <table><thead><tr><th>时间</th><th>用户</th><th>来源 IP</th><th>动作</th><th>对象</th><th>结果</th></tr></thead>
+    <tbody id="auditBody"></tbody></table>
+  </div>
 </div>
 
 <div class="modal" id="pwdModal"><div class="box">
-<h2>修改密码</h2>
-<input id="pwdOld" type="password" placeholder="原密码" class="mt">
-<input id="pwdNew" type="password" placeholder="新密码（≥12 位，含大小写/数字/符号）" class="mt">
-<input id="pwdConfirm" type="password" placeholder="确认新密码" class="mt">
-<div class="row mt"><button id="pwdSave">保存</button><button class="ghost" id="pwdCancel">取消</button></div>
-<div class="err mono" id="pwdMsg"></div>
+  <h2 style="margin-top:0">修改密码</h2>
+  <input id="pwdOld" type="password" placeholder="原密码" style="width:100%;margin-bottom:9px">
+  <input id="pwdNew" type="password" placeholder="新密码（≥12 位，含大小写/数字/符号）" style="width:100%;margin-bottom:9px">
+  <input id="pwdConfirm" type="password" placeholder="确认新密码" style="width:100%">
+  <div class="msg" id="pwdMsg"></div>
+  <div class="modal-foot"><button class="btn" id="pwdSave">保存</button><button class="btn ghost" id="pwdCancel">取消</button></div>
+</div></div>
+
+<div class="modal" id="bwModal"><div class="box wide">
+  <div class="row between"><h2 style="margin:0">手机号登录 · 官方页面</h2><button class="btn ghost sm" id="bwCancel">关闭</button></div>
+  <div class="steps">① 在下方页面输入手机号　② 勾选「已阅读并同意」后点「下一步 / 获取验证码」　③ 填写短信验证码　④ 登录成功自动保存。<b>也可扫码登录；滑块等安全验证同样在这里完成。</b></div>
+  <div class="stage"><img id="bwImg" alt="官方登录页"><div class="loading" id="bwLoading">正在启动浏览器…</div></div>
+  <div class="row">
+    <input id="bwText" placeholder="要填入页面的内容（手机号 / 验证码），回车即发送" style="flex:1;min-width:240px">
+    <button class="btn ghost" id="bwSend">填入页面</button>
+    <button class="btn ghost" id="bwBack">退格</button>
+    <button class="btn ghost" id="bwReload">刷新页面</button>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <input id="bwLabel" placeholder="账号备注名，如 豆包-小号" style="width:220px">
+    <button class="btn" id="bwFinish">保存并完成</button>
+    <span class="msg" id="bwMsg"></span>
+  </div>
+  <div class="bwstat" id="bwStatus"></div>
 </div></div>
 
 <script>
-const CSRF="__CSRF__";
-function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-let accounts=[];
-async function api(url,opts={}){
+var CSRF="__CSRF__";
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+var accounts=[];
+async function api(url,opts){
+  opts=opts||{};
   opts.headers=Object.assign({'X-CSRF-Token':CSRF},opts.headers||{});
-  const r=await fetch(url,opts);const j=await r.json();
+  var r=await fetch(url,opts);var j=await r.json();
   if(!j.ok)throw new Error(j.error||'请求失败');return j;
 }
+function platName(p){return p==='doubao'?'豆包':'WorkBuddy'}
+function tagCls(st){return ['签到成功','今日已签到'].indexOf(st)>=0?'ok':(st?'bad':'muted')}
+function fmtTs(ts){return ts?new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}):'-'}
+
 async function loadAccounts(){
-  const j=await api('/api/accounts');accounts=j.accounts;
-  const tb=document.getElementById('accBody');tb.innerHTML='';
-  const sel=document.getElementById('logFilter');sel.innerHTML='<option value="">全部账号</option>';
-  accounts.forEach(a=>{
-    const tr=document.createElement('tr');
-    const plat=a.platform==='doubao'?'豆包':'WorkBuddy';
-    const st=a.last_status||'-';
-    const cls=['签到成功','今日已签到'].includes(a.last_status)?'ok':(a.last_status?'bad':'muted');
-    tr.innerHTML=`<td>${a.id}</td><td>${plat}</td><td>${esc(a.label)}</td>
-      <td class="mono">${esc(a.method)}</td>
-      <td><span class="tag ${cls}">${esc(st)}</span></td>
-      <td class="mono">${esc(a.last_summary||'-')}</td>
-      <td class="mono">${esc(a.last_run_at?new Date(a.last_run_at*1000).toLocaleString():'-')}</td>
-      <td class="row">
-        <button class="ghost" data-act="run" data-id="${a.id}">签到</button>
-        <button class="ghost" data-act="update" data-id="${a.id}">编辑</button>
-        <button class="ghost" data-act="toggle" data-id="${a.id}">${a.enabled?'停用':'启用'}</button>
-        <button class="danger" data-act="delete" data-id="${a.id}">删除</button>
-      </td>`;
+  var j=await api('/api/accounts');accounts=j.accounts;
+  var tb=document.getElementById('accBody');tb.innerHTML='';
+  var sel=document.getElementById('logFilter');var cur=sel.value;
+  sel.innerHTML='<option value="">全部账号</option>';
+  accounts.forEach(function(a){
+    var tr=document.createElement('tr');
+    var st=a.last_status||'-';
+    tr.innerHTML='<td class="mono">#'+a.id+'</td><td>'+platName(a.platform)+'</td><td>'+esc(a.label)+'</td>'
+      +'<td class="mono">'+esc(a.method)+'</td>'
+      +'<td><span class="tag '+tagCls(a.last_status)+'">'+esc(st)+'</span></td>'
+      +'<td class="mono">'+esc(a.last_summary||'-')+'</td>'
+      +'<td class="mono">'+fmtTs(a.last_run_at)+'</td>'
+      +'<td style="text-align:right;white-space:nowrap">'
+      +'<button class="btn ghost sm" data-act="run" data-id="'+a.id+'">签到</button> '
+      +'<button class="btn ghost sm" data-act="update" data-id="'+a.id+'">编辑</button> '
+      +'<button class="btn ghost sm" data-act="toggle" data-id="'+a.id+'">'+(a.enabled?'停用':'启用')+'</button> '
+      +'<button class="btn danger sm" data-act="delete" data-id="'+a.id+'">删除</button></td>';
     tb.appendChild(tr);
-    const o=document.createElement('option');o.value=a.id;o.textContent=plat+' · '+a.label;sel.appendChild(o);
+    var o=document.createElement('option');o.value=a.id;o.textContent=platName(a.platform)+' · '+a.label;sel.appendChild(o);
   });
-  tb.querySelectorAll('button').forEach(b=>b.onclick=()=>act(b.dataset.act,b.dataset.id));
+  if(cur)sel.value=cur;
+  document.getElementById('accEmpty').style.display=accounts.length?'none':'block';
+  document.getElementById('stTotal').textContent=accounts.length;
+  document.getElementById('stEnabled').textContent='启用 '+accounts.filter(function(x){return x.enabled}).length;
+  tb.querySelectorAll('button').forEach(function(b){b.onclick=function(){act(b.dataset.act,b.dataset.id)}});
+  if(accounts.length){
+    var last=accounts.filter(function(x){return x.last_run_at}).sort(function(a,b){return b.last_run_at-a.last_run_at})[0];
+    document.getElementById('stLast').textContent=last?fmtTs(last.last_run_at).replace(/^\\d{4}\\//,''):'-';
+    document.getElementById('stLastS').textContent=last?(platName(last.platform)+' · '+(last.last_status||'-')):'尚无记录';
+  }
 }
+
 async function loadRuns(){
-  const aid=document.getElementById('logFilter').value;
-  const j=await api('/api/runs'+(aid?'?account_id='+aid:''));
-  const tb=document.getElementById('runBody');tb.innerHTML='';
-  j.runs.forEach(r=>{
-    const cls=r.ok?'ok':'bad';
-    const tr=document.createElement('tr');
-    tr.innerHTML=`<td class="mono">${esc(new Date(r.started_at*1000).toLocaleString())}</td>
-      <td><span class="tag ${cls}">${esc(r.status)}</span></td>
-      <td>${esc(r.summary)}</td><td class="mono">${esc(r.credits||'-')}</td>
-      <td><div class="detail">${esc(r.detail||'')}</div></td>`;
+  var aid=document.getElementById('logFilter').value;
+  var j=await api('/api/runs'+(aid?'?account_id='+aid:''));
+  var tb=document.getElementById('runBody');tb.innerHTML='';
+  var today=new Date();today.setHours(0,0,0,0);
+  var okc=0,badc=0;
+  j.runs.forEach(function(r){
+    if(r.started_at*1000>=today.getTime()){if(r.ok)okc++;else badc++}
+    var tr=document.createElement('tr');
+    tr.innerHTML='<td class="mono">'+fmtTs(r.started_at)+'</td>'
+      +'<td><span class="tag '+(r.ok?'ok':'bad')+'">'+esc(r.status)+'</span></td>'
+      +'<td>'+esc(r.summary)+'</td><td class="mono">'+esc(r.credits||'-')+'</td>'
+      +'<td>'+(r.detail?'<div class="detail">'+esc(r.detail)+'</div>':'-')+'</td>';
     tb.appendChild(tr);
   });
+  document.getElementById('stOk').textContent=okc;
+  document.getElementById('stBad').textContent=badc;
 }
+
 async function loadAudit(){
-  const j=await api('/api/audit');
-  const tb=document.getElementById('auditBody');tb.innerHTML='';
-  j.audit.forEach(a=>{
-    const tr=document.createElement('tr');
-    tr.innerHTML=`<td class="mono">${esc(new Date(a.ts*1000).toLocaleString())}</td>
-      <td>${esc(a.username||'-')}</td><td class="mono">${esc(a.ip||'-')}</td>
-      <td>${esc(a.action)}</td><td class="mono">${esc(a.target||'-')}</td><td>${esc(a.result||'-')}</td>`;
+  var j=await api('/api/audit');
+  var tb=document.getElementById('auditBody');tb.innerHTML='';
+  j.audit.forEach(function(a){
+    var tr=document.createElement('tr');
+    tr.innerHTML='<td class="mono">'+fmtTs(a.ts)+'</td><td>'+esc(a.username||'-')+'</td>'
+      +'<td class="mono">'+esc(a.ip||'-')+'</td><td>'+esc(a.action)+'</td>'
+      +'<td class="mono">'+esc(a.target||'-')+'</td><td>'+esc(a.result||'-')+'</td>';
     tb.appendChild(tr);
   });
 }
-async function act(act,id){
-  if(act==='delete'&&!confirm('确认删除该账号及其日志？'))return;
-  if(act==='update'){
-    const cur=accounts.find(x=>x.id===id);
-    const label=prompt('备注名',cur.label); if(label===null)return;
-    const note=prompt('备注（可选）',cur.note||''); if(note===null)return;
-    await api(`/api/accounts/${id}/update`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label,note})});
+
+async function act(a,id){
+  if(a==='delete'&&!confirm('确认删除该账号及其日志？'))return;
+  if(a==='update'){
+    var cur=accounts.filter(function(x){return x.id===id})[0];
+    var label=prompt('备注名',cur.label);if(label===null)return;
+    var note=prompt('备注（可选）',cur.note||'');if(note===null)return;
+    await api('/api/accounts/'+id+'/update',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label:label,note:note})});
   }else{
-    await api(`/api/accounts/${id}/${act}`,{method:'POST'});
+    await api('/api/accounts/'+id+'/'+a,{method:'POST'});
   }
   loadAccounts();loadRuns();loadAudit();
 }
-document.getElementById('runAll').onclick=async()=>{
-  const j=await api('/api/run/all',{method:'POST'});
-  alert('执行完成：'+j.results.map(r=>r.platform+'/'+r.status).join('；'));
-  loadAccounts();loadRuns();
+
+document.getElementById('runAll').onclick=async function(){
+  this.disabled=true;
+  try{var j=await api('/api/run/all',{method:'POST'});
+    alert('执行完成：'+j.results.map(function(r){return platName(r.platform)+'/'+r.status}).join('；'));
+    loadAccounts();loadRuns();loadAudit();
+  }catch(e){alert(e.message)}finally{this.disabled=false}
 };
 document.getElementById('logFilter').onchange=loadRuns;
 
-// tabs
-document.querySelectorAll('.tab').forEach(t=>t.onclick=()=>{
-  document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
+document.querySelectorAll('.tab').forEach(function(t){t.onclick=function(){
+  document.querySelectorAll('.tab').forEach(function(x){x.classList.remove('active')});
   t.classList.add('active');
-  document.getElementById('pane-oauth').style.display=t.dataset.tab==='oauth'?'':'none';
-  document.getElementById('pane-cookie').style.display=t.dataset.tab==='cookie'?'':'none';
-});
+  ['phone','oauth','cookie'].forEach(function(k){
+    document.getElementById('pane-'+k).style.display=t.dataset.tab===k?'':'none';
+  });
+}});
 
-// oauth start + poll
-let pollTimer=null;
-document.getElementById('oaStart').onclick=async()=>{
-  const label=document.getElementById('oaLabel').value.trim();
-  oaMsg.textContent='正在生成授权链接...';
+document.querySelectorAll('.nav a').forEach(function(a){a.onclick=function(){
+  document.querySelectorAll('.nav a').forEach(function(x){x.classList.remove('active')});
+  a.classList.add('active');
+  var el=document.getElementById(a.dataset.sec);
+  if(el)el.scrollIntoView({behavior:'smooth',block:'start'});
+}});
+
+document.getElementById('btnOut').onclick=function(){location.href='/logout'};
+
+// ---------------- 手机号登录（远程官方页面） ----------------
+var bw={sid:null,img:null,timer:null,statusTimer:null,dragging:false,dragStart:null};
+var bwEl={
+  modal:document.getElementById('bwModal'),img:document.getElementById('bwImg'),
+  loading:document.getElementById('bwLoading'),status:document.getElementById('bwStatus'),
+  msg:document.getElementById('bwMsg'),label:document.getElementById('bwLabel'),
+  text:document.getElementById('bwText')
+};
+
+function bwToast(m,ok){bwEl.msg.style.color=ok?'#8bf0c2':'#ffa8b4';bwEl.msg.textContent=m}
+
+async function bwStart(){
+  var label=document.getElementById('phLabel').value.trim();
+  document.getElementById('phMsg').textContent='正在启动官方登录页…';
+  bwEl.modal.classList.add('show');
+  bwEl.loading.style.display='flex';bwEl.loading.textContent='正在启动浏览器…';
+  bwEl.img.style.display='block';
+  bwEl.status.textContent='启动浏览器…';
   try{
-    const j=await api('/api/auth/start',{method:'POST',headers:{'Content-Type':'application/json'},
+    var j=await api('/api/login/browser/start',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({platform:'doubao',label:label})});
+    bw.sid=j.sid;bwEl.label.value=label||'豆包-手机号登录';
+    bwEl.loading.textContent='正在加载官方登录页（首次可能需要 30~60 秒）…';
+    bwLoadFrame();bwPoll();
+    bw.timer=setInterval(bwLoadFrame,1400);
+    bw.statusTimer=setInterval(bwPoll,2200);
+    document.getElementById('phMsg').textContent='';
+  }catch(e){
+    bwEl.status.textContent='';
+    bwEl.loading.style.display='block';
+    bwEl.loading.textContent=e.message;
+    document.getElementById('phMsg').textContent=e.message;
+  }
+}
+
+function bwLoadFrame(){
+  if(!bw.sid)return;
+  bwEl.img.src='/api/login/browser/frame?sid='+bw.sid+'&t='+Date.now();
+}
+
+async function bwPoll(){
+  if(!bw.sid)return;
+  try{
+    var r=await fetch('/api/login/browser/status?sid='+bw.sid,{headers:{'X-CSRF-Token':CSRF}});
+    var j=await r.json();
+    if(!j.ok){bwEl.status.textContent=j.error||'';return}
+    if(j.ready){bwEl.loading.style.display='none'}
+    else{bwEl.loading.style.display='flex';bwEl.loading.textContent='正在加载官方登录页（首次可能需要 30~60 秒）…'}
+    bwEl.status.textContent='页面: '+(j.title||'加载中')+'  |  '+(j.url||'').slice(0,90);
+    if(j.logged_in){
+      bwEl.status.textContent='已检测到登录成功，正在保存…';
+      clearInterval(bw.statusTimer);bw.statusTimer=null;
+      bwFinish(true);
+    }
+  }catch(e){}
+}
+
+async function bwInput(ev){
+  if(!bw.sid)return;
+  try{await api('/api/login/browser/input',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({sid:bw.sid,event:ev})})}catch(e){bwToast(e.message,false)}
+}
+
+function bwPoint(e){
+  var r=bwEl.img.getBoundingClientRect();
+  var sx=bwEl.img.naturalWidth/r.width, sy=bwEl.img.naturalHeight/r.height;
+  return {x:Math.round((e.clientX-r.left)*sx),y:Math.round((e.clientY-r.top)*sy)};
+}
+bwEl.img.addEventListener('mousedown',function(e){
+  e.preventDefault();var p=bwPoint(e);bw.dragging=true;bw.dragStart=p;
+});
+bwEl.img.addEventListener('mouseup',function(e){
+  if(!bw.dragging)return;bw.dragging=false;
+  var p=bwPoint(e),s=bw.dragStart;
+  if(Math.abs(p.x-s.x)>6||Math.abs(p.y-s.y)>6){bwInput({type:'drag',x1:s.x,y1:s.y,x2:p.x,y2:p.y})}
+  else{bwInput({type:'click',x:p.x,y:p.y})}
+});
+bwEl.img.addEventListener('wheel',function(e){
+  e.preventDefault();var p=bwPoint(e);
+  bwInput({type:'wheel',x:p.x,y:p.y,dy:e.deltaY});
+},{passive:false});
+
+document.getElementById('bwSend').onclick=function(){
+  var v=bwEl.text.value;if(!v)return;
+  bwInput({type:'text',value:v});bwEl.text.value='';
+};
+bwEl.text.addEventListener('keydown',function(e){
+  if(e.key==='Enter'){e.preventDefault();document.getElementById('bwSend').click();}
+});
+document.getElementById('bwBack').onclick=function(){bwInput({type:'key',name:'Backspace'})};
+document.getElementById('bwReload').onclick=function(){bwInput({type:'reload'});bwLoadFrame()};
+
+async function bwFinish(auto){
+  if(!bw.sid)return;
+  try{
+    var j=await api('/api/login/browser/finish',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({sid:bw.sid,label:bwEl.label.value.trim()})});
+    bwToast('已保存账号 #'+j.id+'（'+j.label+'）',true);
+    bwStop();loadAccounts();loadRuns();loadAudit();
+    setTimeout(function(){bwEl.modal.classList.remove('show')},900);
+  }catch(e){
+    bwToast(e.message,false);
+    if(!auto&&bw.sid&&bw.statusTimer===null){bw.statusTimer=setInterval(bwPoll,2200)}
+  }
+}
+document.getElementById('bwFinish').onclick=function(){bwFinish(false)};
+
+function bwStop(){
+  clearInterval(bw.timer);bw.timer=null;
+  clearInterval(bw.statusTimer);bw.statusTimer=null;
+  if(bw.sid){api('/api/login/browser/close',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({sid:bw.sid})}).catch(function(){});}
+  bw.sid=null;
+}
+document.getElementById('bwCancel').onclick=function(){bwStop();bwEl.modal.classList.remove('show')};
+document.getElementById('phStart').onclick=bwStart;
+
+// WorkBuddy 授权链接
+var pollTimer=null;
+document.getElementById('oaStart').onclick=async function(){
+  var label=document.getElementById('oaLabel').value.trim();
+  document.getElementById('oaMsg').textContent='正在生成授权链接…';
+  try{
+    var j=await api('/api/auth/start',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({platform:'workbuddy',label:label})});
-    oaMsg.textContent='请在官方页面完成登录';
-    const link=document.getElementById('oaLink');
-    link.style.display='block';
-    link.innerHTML='授权链接：<a href="'+esc(j.auth_url)+'" target="_blank" rel="noopener noreferrer">'+esc(j.auth_url)+'</a>';
+    document.getElementById('oaMsg').textContent='请在官方页面完成登录';
+    var link=document.getElementById('oaLink');link.style.display='block';
+    link.innerHTML='授权链接：<a href="'+esc(j.auth_url)+'" target="_blank" rel="noopener noreferrer" style="color:#7fd8e6">'+esc(j.auth_url)+'</a>';
     if(pollTimer)clearInterval(pollTimer);
-    pollTimer=setInterval(async()=>{
-      const p=await api('/api/auth/poll?state='+encodeURIComponent(j.state));
-      if(p.status==='done'){clearInterval(pollTimer);oaMsg.textContent='授权成功，已保存账号';loadAccounts();loadRuns();loadAudit();}
-      else if(p.status==='expired'){clearInterval(pollTimer);oaMsg.textContent='授权链接已过期，请重新生成';}
+    pollTimer=setInterval(async function(){
+      var p=await api('/api/auth/poll?state='+encodeURIComponent(j.state));
+      if(p.status==='done'){clearInterval(pollTimer);document.getElementById('oaMsg').textContent='授权成功，已保存账号';loadAccounts();loadRuns();loadAudit();}
+      else if(p.status==='expired'){clearInterval(pollTimer);document.getElementById('oaMsg').textContent='授权链接已过期，请重新生成';}
     },3000);
-  }catch(e){oaMsg.textContent=e.message}
+  }catch(e){document.getElementById('oaMsg').textContent=e.message}
 };
 
-// cookie save
-document.getElementById('ckSave').onclick=async()=>{
-  const body={platform:ckPlatform.value,label:ckLabel.value,method:ckMethod.value,credential:ckCred.value};
+document.getElementById('ckSave').onclick=async function(){
+  var body={platform:document.getElementById('ckPlatform').value,label:document.getElementById('ckLabel').value,
+    method:document.getElementById('ckMethod').value,credential:document.getElementById('ckCred').value};
   try{await api('/api/accounts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    ckMsg.textContent='已保存';ckCred.value='';loadAccounts();loadAudit();}
-  catch(e){ckMsg.textContent=e.message}
+    document.getElementById('ckMsg').textContent='已保存';
+    document.getElementById('ckCred').value='';loadAccounts();loadAudit();}
+  catch(e){document.getElementById('ckMsg').textContent=e.message}
 };
 
-// password modal
-document.getElementById('btnPwd').onclick=()=>{pwdModal.classList.add('show');pwdMsg.textContent='';};
-document.getElementById('pwdCancel').onclick=()=>pwdModal.classList.remove('show');
-document.getElementById('pwdSave').onclick=async()=>{
+document.getElementById('btnPwd').onclick=function(){document.getElementById('pwdModal').classList.add('show');document.getElementById('pwdMsg').textContent='';};
+document.getElementById('pwdCancel').onclick=function(){document.getElementById('pwdModal').classList.remove('show')};
+document.getElementById('pwdSave').onclick=async function(){
   try{await api('/api/password',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({old_password:pwdOld.value,new_password:pwdNew.value,confirm_password:pwdConfirm.value})});
-    pwdMsg.textContent='密码已修改';pwdModal.classList.remove('show');}
-  catch(e){pwdMsg.textContent=e.message}
+    body:JSON.stringify({old_password:document.getElementById('pwdOld').value,
+      new_password:document.getElementById('pwdNew').value,confirm_password:document.getElementById('pwdConfirm').value})});
+    document.getElementById('pwdMsg').textContent='密码已修改';
+    document.getElementById('pwdModal').classList.remove('show');}
+  catch(e){document.getElementById('pwdMsg').textContent=e.message}
 };
 
 loadAccounts();loadRuns();loadAudit();
@@ -684,6 +1114,8 @@ def main():
     httpd = HTTPServer((config.HOST, config.PORT), ConsoleHandler)
     httpd.sessions = {}
     httpd.login_fails = {}
+    httpd.browser = browser.Manager(config.CHROME_BIN, config.BROWSER_PORT, config.BROWSER_DATA,
+                                    idle=config.BROWSER_IDLE, lifetime=config.BROWSER_LIFETIME)
     print("Checkin console listening on %s:%d" % (config.HOST, config.PORT))
     httpd.serve_forever()
 

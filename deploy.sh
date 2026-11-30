@@ -31,6 +31,7 @@ ENV_FILE="/etc/checkin-console.env"
 chmod 600 "$ENV_FILE"
 echo "CHECKIN_ADMIN_USER=$ADMIN_USER" >> "$ENV_FILE"
 echo "CHECKIN_PORT=$PORT" >> "$ENV_FILE"
+echo "CHECKIN_CHROME_BIN=${CHECKIN_CHROME_BIN:-/opt/checkin-browser/chrome-linux/chrome}" >> "$ENV_FILE"
 if [ -n "${CHECKIN_ADMIN_PASSWORD:-}" ]; then
   echo "CHECKIN_ADMIN_PASSWORD=$CHECKIN_ADMIN_PASSWORD" >> "$ENV_FILE"
 fi
@@ -72,4 +73,5 @@ echo
 echo "部署完成。控制台端口：$PORT"
 echo "默认账号：$ADMIN_USER"
 [ -z "${CHECKIN_ADMIN_PASSWORD:-}" ] && echo "注意：未设置 CHECKIN_ADMIN_PASSWORD，使用初始默认口令，登录后请立即在页面修改。"
+echo "如需「手机号登录」，再执行：sudo $SCRIPT_DIR/tools/install-browser.sh"
 echo "运维命令：systemctl status|restart checkin-console.service"

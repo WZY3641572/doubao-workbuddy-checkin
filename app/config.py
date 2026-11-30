@@ -15,7 +15,15 @@ _PASSWORD_SALT_RAW = os.environ.get("CHECKIN_PASSWORD_SALT", "checkin-console-st
 PASSWORD_SALT = _PASSWORD_SALT_RAW.encode("utf-8")
 PBKDF2_ROUNDS = 120000
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.2.0"
+
+# 官方登录页远程浏览器（手机号 + 验证码 / 扫码登录）
+BROWSER_ENABLED = os.environ.get("CHECKIN_BROWSER_ENABLED", "1") == "1"
+CHROME_BIN = os.environ.get("CHECKIN_CHROME_BIN", "/opt/checkin-browser/chrome-linux/chrome")
+BROWSER_PORT = int(os.environ.get("CHECKIN_BROWSER_PORT", "9223"))
+BROWSER_DATA = os.environ.get("CHECKIN_BROWSER_DATA", "/opt/checkin/data/browser")
+BROWSER_IDLE = int(os.environ.get("CHECKIN_BROWSER_IDLE", "600"))
+BROWSER_LIFETIME = int(os.environ.get("CHECKIN_BROWSER_LIFETIME", "1500"))
 
 # 会话：空闲超时 30 分钟，绝对超时 12 小时
 SESSION_IDLE = 30 * 60

@@ -4,13 +4,14 @@
 
 > 本项目仅用于管理你本人有权操作的账号；请遵守对应平台的服务条款，勿用于批量注册、养号或绕过风控。
 
-当前版本：**v2.1.0**
+当前版本：**v2.2.0**
 
 ## 功能特性
 
-- **Web 控制台**：账号添加 / 编辑 / 停用 / 删除、手动签到、批量签到、签到日志与审计记录查看。
-- **两种账号接入方式**
-  - 授权登录（WorkBuddy）：设备授权流程，官方页面完成手机号验证码 / 密码 / 扫码登录后，后台自动轮询并保存访问令牌，无需粘贴 Cookie。
+- **Web 控制台**：账号添加 / 编辑 / 停用 / 删除、手动签到、批量签到、签到日志与审计记录查看；深色仪表盘界面，含概览统计、分区导航与状态徽标。
+- **三种账号接入方式**
+  - **手机号登录（豆包，推荐）**：控制台内嵌官方登录页，输入手机号 → 点「下一步 / 获取验证码」→ 填写短信验证码 → 登录态自动保存，无需手工复制 Cookie。支持扫码登录与安全验证。
+  - 授权登录（WorkBuddy）：设备授权流程，官方页面完成登录后，后台自动轮询并保存访问令牌。
   - Cookie / 令牌导入：豆包粘贴浏览器 Cookie 串；WorkBuddy 粘贴令牌 JSON、Bearer 令牌，或对接既有已登录部署。
 - **定时签到**：crontab 每天 09:10 / 14:10 / 20:10 自动执行全部启用账号。
 - **安全基线**：口令 PBKDF2 哈希、登录失败锁定、会话超时与注销、CSRF 防护、安全响应头、凭证静态加密存储、敏感信息脱敏回显、操作审计。
@@ -21,6 +22,7 @@
 - Linux 服务器，Python 3.6+（无第三方运行时依赖）
 - 可选：`pycrypto`（凭证 AES 加密；未安装时回退 Base64，仅建议本地自测）
 - `systemd`、`crontab`、`ufw`（部署脚本使用，缺失项可手工补齐）
+- **手机号登录**需额外安装 Chromium（见下方「安装登录用浏览器」，约 200MB 磁盘、运行时约 300–450MB 内存）
 
 ## 一键部署
 
@@ -43,6 +45,20 @@ sudo CHECKIN_ADMIN_PASSWORD='你的强密码（≥12位，含大小写/数字/�
 | `CHECKIN_ADMIN_USER` | `admin` | 管理员账号 |
 | `CHECKIN_ADMIN_PASSWORD` | `changeme-on-first-login` | 初始管理员口令 |
 | `CHECKIN_PASSWORD_SALT` | 内置静态值 | 口令哈希盐值，生产环境建议自定义 |
+| `CHECKIN_CHROME_BIN` | `/opt/checkin-browser/chrome-linux/chrome` | 登录用 Chromium 路径 |
+| `CHECKIN_BROWSER_ENABLED` | `1` | 是否启用手机号登录 |
+| `CHECKIN_BROWSER_IDLE` | `600` | 登录会话空闲自动关闭（秒） |
+| `CHECKIN_BROWSER_LIFETIME` | `1500` | 登录会话最长存活（秒） |
+
+## 安装登录用浏览器（手机号登录）
+
+```bash
+sudo ./tools/install-browser.sh
+```
+
+脚本把 Chromium 装到 `/opt/checkin-browser`（不进系统包管理，可整目录删除），默认优先国内镜像。
+
+> 为什么需要浏览器：豆包 passport 的短信接口对非官方应用返回「该应用无权限」，服务端无法直接调用；只有真实浏览器访问官方登录页才能拿到会话。控制台把官方页面在本机无头 Chromium 中渲染，画面转发给管理员本人操作，**不采集口令、不代替用户通过验证码**，登录成功后仅保存会话 Cookie。
 
 ## 手动部署（不使用脚本）
 
@@ -68,7 +84,8 @@ sudo systemctl enable --now checkin-console.service
 
 ### 添加账号
 
-- **授权登录（WorkBuddy）**：选择平台与备注 → 生成授权链接 → 在打开的官方页面完成登录 → 控制台自动轮询，成功后令牌加密入库。授权链接 10 分钟有效。
+- **手机号登录（豆包）**：填写备注名 → 点「打开登录页」→ 控制台弹出官方登录页画面 → 在画面中点手机号输入框，输入手机号，点「下一步 / 获取验证码」；收到短信后把验证码填进画面并提交；检测到登录成功后自动保存会话。也可直接用手机扫码登录。
+- **授权登录（WorkBuddy）**：选择备注 → 生成授权链接 → 在打开的官方页面完成登录 → 控制台自动轮询，成功后令牌加密入库。授权链接 10 分钟有效。
 - **Cookie / 令牌导入**
   - 豆包：浏览器登录 `https://www.doubao.com/chat/`，F12 → 网络，任选一条发往 `doubao.com` 的请求，复制 Request Headers 中的完整 Cookie 串粘贴保存。
   - WorkBuddy：粘贴令牌 JSON（`accessToken` / `refreshToken` / `expiresAt` / `uid`）或单个 Bearer `accessToken`。
@@ -89,12 +106,15 @@ sudo systemctl enable --now checkin-console.service
 ```
 doubao-workbuddy-checkin/
 ├── app/
-│   ├── server.py        # Web 控制台：会话、CSRF、账号管理、授权登录、审计查询、改密
+│   ├── server.py        # Web 控制台：会话、CSRF、账号管理、手机号登录、授权登录、审计查询、改密
+│   ├── browser.py       # 官方登录页远程浏览器（Chromium + CDP，自实现 WebSocket 客户端）
 │   ├── store.py         # SQLite 封装：账号 / 记录 / 审计 / 用户 / 授权状态
 │   ├── runners.py       # 平台适配器：豆包 Cookie 签到、WorkBuddy 令牌签到 / 上游调度
 │   ├── crypto.py        # 凭证 AES-256-CBC + HMAC 加解密
-│   ├── config.py        # 端口、口令策略、会话超时、锁定阈值、安全响应头
+│   ├── config.py        # 端口、口令策略、会话超时、锁定阈值、安全响应头、浏览器参数
 │   └── cli_runner.py    # 定时任务入口：遍历启用账号执行签到并落库
+├── tools/
+│   └── install-browser.sh   # 安装手机号登录所需 Chromium
 ├── deploy.sh            # 一键部署脚本
 ├── requirements.txt     # 可选依赖说明
 └── README.md
@@ -113,6 +133,12 @@ doubao-workbuddy-checkin/
 
 ## 版本记录
 
+### v2.2.0
+
+- 新增「手机号登录」：控制台内嵌官方登录页（服务器本机 Chromium 渲染、CDP 转发画面与输入），输入手机号、自行填写短信验证码后自动接管登录态，无需手工复制 Cookie；支持扫码登录与安全验证。
+- 控制台界面重做：深色仪表盘、左侧分区导航、概览统计卡、状态徽标、统一表格与弹层组件；登录页同步改版。
+- 新增 `tools/install-browser.sh`，一键安装登录用 Chromium（国内镜像优先、失败回退官方源）。
+
 ### v2.1.0
 
 - 修复 CSP `script-src 'self'` 拦截页面内联脚本、导致登录表单事件无法绑定、浏览器内点「登录」无响应的问题；`script-src` 放行 `unsafe-inline`（页面渲染均经转义，不拼接用户可控 HTML）。
@@ -127,4 +153,6 @@ doubao-workbuddy-checkin/
 
 - **豆包查询正常但领取被风控拦截**：部分环境下领取接口要求平台前端 SDK 签名，服务端纯 HTTP 重放可能被风控码拦截；以实际平台策略为准。
 - **WorkBuddy 令牌过期**：有 `refreshToken` 时自动续期；刷新失败需重新走授权登录。
-- **豆包不支持授权登录**：豆包 Web 登录受前端签名保护，当前只能通过 Cookie 导入。
+- **豆包不支持授权链接登录**：改用「手机号登录」（内嵌官方页面，输入手机号与短信验证码）或 Cookie 导入。服务端直接调用短信接口会被平台判定「非法应用」，因此必须由真实浏览器承载官方页面。
+- **手机号登录提示「服务器未安装 Chromium」**：执行 `sudo ./tools/install-browser.sh` 后重启服务；自定义路径用 `CHECKIN_CHROME_BIN` 指定。
+- **登录页画面卡住 / 空白**：多为服务器到 `accounts.doubao.com` 网络不通，先 `curl -I https://accounts.doubao.com` 排查；会话空闲 10 分钟或超过 25 分钟会自动关闭，重新点「打开登录页」即可。
