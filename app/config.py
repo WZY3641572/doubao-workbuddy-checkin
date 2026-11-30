@@ -15,7 +15,7 @@ _PASSWORD_SALT_RAW = os.environ.get("CHECKIN_PASSWORD_SALT", "checkin-console-st
 PASSWORD_SALT = _PASSWORD_SALT_RAW.encode("utf-8")
 PBKDF2_ROUNDS = 120000
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 
 # 官方登录页远程浏览器（手机号 + 验证码 / 扫码登录）
 BROWSER_ENABLED = os.environ.get("CHECKIN_BROWSER_ENABLED", "1") == "1"

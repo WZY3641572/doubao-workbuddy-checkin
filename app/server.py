@@ -175,7 +175,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             store.audit(config.ADMIN_USER, self.client_ip(), "logout", "", "ok")
             self.redirect("/login")
             return
-        if not self.require_auth():
+        if not self.require_auth(api=path.startswith("/api")):
             return
 
         if path == "/":
@@ -355,7 +355,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     def _start_oauth(self, body):
         store.oauth_purge_expired()
         platform = str(body.get("platform", ""))
-        label = str(body.get("label", "")).strip() or "未命名-WorkBuddy"
+        label = str(body.get("label", "")).strip() or "WorkBuddy-授权号"
         if platform != "workbuddy":
             self.send_json({"ok": False, "error": "当前仅 WorkBuddy 支持授权链接；豆包请使用手机号登录"}, 400)
             return
@@ -551,7 +551,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------- add account
     def _add_account(self, body):
         platform = str(body.get("platform", ""))
-        label = str(body.get("label", "")).strip() or ("未命名-" + platform)
+        label = str(body.get("label", "")).strip() or ("豆包-新账号" if platform == "doubao" else "WorkBuddy-新账号")
         method = str(body.get("method", "cookie"))
         note = str(body.get("note", ""))[:200]
         raw = str(body.get("credential", "")).strip()
@@ -674,6 +674,9 @@ button{font-family:inherit}
 .side-foot .u{display:flex;align-items:center;gap:8px;color:var(--dim);margin-bottom:10px}
 .avatar{width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,#22d3ee,#0e7490);display:flex;align-items:center;justify-content:center;font-size:12px;color:#04141a;font-weight:700}
 .main{margin-left:228px;padding:26px 30px 60px}
+.page{display:none}
+.page.on{display:block}
+.quick{display:flex;gap:10px;flex-wrap:wrap;margin-top:6px}
 .top{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:20px}
 .top h1{margin:0;font-size:22px;font-weight:650;letter-spacing:.01em}
 .top p{margin:6px 0 0;color:var(--mute);font-size:12.5px}
@@ -705,7 +708,7 @@ select{min-width:120px}
 .tab.active{background:rgba(34,211,238,.13);color:#a9f0fb;box-shadow:inset 0 0 0 1px rgba(34,211,238,.3)}
 table{width:100%;border-collapse:collapse;font-size:13px}
 th,td{padding:10px 9px;text-align:left;border-bottom:1px solid #131f2a;vertical-align:middle}
-th{color:var(--mute);font-weight:500;font-size:11.5px;letter-spacing:.05em;text-transform:uppercase}
+th{color:var(--mute);font-weight:500;font-size:11.5px;letter-spacing:.05em;white-space:nowrap}
 tbody tr:hover{background:#0b141d}
 .tag{display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border-radius:999px;font-size:11.5px;border:1px solid transparent;white-space:nowrap}
 .tag:before{content:"";width:5px;height:5px;border-radius:50%}
@@ -716,6 +719,7 @@ tbody tr:hover{background:#0b141d}
 .tag.muted{background:#101a24;border-color:#22303f;color:var(--mute)}
 .tag.muted:before{background:#3a4a5c}
 .mono{font-family:ui-monospace,Consolas,monospace;font-size:12px;color:var(--dim)}
+.nw{white-space:nowrap}
 .hint{background:#0a1219;border-left:2px solid var(--accent);border-radius:0 9px 9px 0;padding:10px 13px;font-size:12.5px;color:#9fb0c3;line-height:1.7;margin:10px 0}
 details{margin:8px 0}
 summary{cursor:pointer;color:#7fd8e6;font-size:12.5px}
@@ -732,16 +736,21 @@ summary{cursor:pointer;color:#7fd8e6;font-size:12.5px}
 .loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#04070a;color:#61718a;font-size:12.5px}
 .bwstat{font-size:11.5px;color:var(--mute);margin-top:8px;font-family:ui-monospace,Consolas,monospace;min-height:16px;word-break:break-all}
 .msg{font-size:12.5px;margin-top:8px;min-height:18px}
+.toast{position:fixed;right:26px;bottom:26px;z-index:80;max-width:360px;padding:11px 16px;border-radius:11px;
+  background:#10202b;border:1px solid rgba(34,211,238,.35);color:#bff2fb;font-size:12.5px;
+  box-shadow:0 12px 40px rgba(0,0,0,.55);opacity:0;transform:translateY(8px);transition:.18s;pointer-events:none}
+.toast.show{opacity:1;transform:none}
+.toast.bad{border-color:rgba(255,113,134,.45);color:#ffc2cb;background:#1b1013}
 .modal-foot{display:flex;gap:10px;margin-top:14px}
 </style></head><body>
 
 <div class="sidebar">
   <div class="brand"><span class="dot"></span><b>签到控制台</b><span class="v">v__VER__</span></div>
   <div class="nav">
-    <a class="active" data-sec="sec-overview"><i></i>概览</a>
-    <a data-sec="sec-connect"><i></i>账号接入</a>
-    <a data-sec="sec-logs"><i></i>签到日志</a>
-    <a data-sec="sec-audit"><i></i>操作审计</a>
+    <a class="active" data-sec="page-overview"><i></i>概览</a>
+    <a data-sec="page-connect"><i></i>账号接入</a>
+    <a data-sec="page-logs"><i></i>签到日志</a>
+    <a data-sec="page-audit"><i></i>操作审计</a>
   </div>
   <div class="side-foot">
     <div class="u"><span class="avatar">A</span><span>admin</span></div>
@@ -750,25 +759,36 @@ summary{cursor:pointer;color:#7fd8e6;font-size:12.5px}
 </div>
 
 <div class="main">
-  <div class="top" id="sec-overview">
-    <div><h1>签到概览</h1><p>账号签到状态、额度与最近执行结果</p></div>
-    <div class="row"><button class="btn" id="runAll">全部立即签到</button></div>
-  </div>
-
-  <div class="grid">
-    <div class="stat c1"><div class="k">账号总数</div><div class="n" id="stTotal">0</div><div class="s" id="stEnabled">启用 0</div></div>
-    <div class="stat c2"><div class="k">今日成功</div><div class="n" id="stOk">0</div><div class="s">最近 24 小时</div></div>
-    <div class="stat c3"><div class="k">今日失败</div><div class="n" id="stBad">0</div><div class="s">需要关注</div></div>
-    <div class="stat"><div class="k">最近执行</div><div class="n" style="font-size:15px" id="stLast">-</div><div class="s" id="stLastS">尚无记录</div></div>
-  </div>
-
-  <div class="card" id="sec-connect">
-    <h2>添加账号<em>手机号验证码 / 授权链接 / 手工导入</em></h2>
-    <div class="tabs">
-      <button class="tab active" data-tab="phone">手机号登录（推荐）</button>
-      <button class="tab" data-tab="oauth">WorkBuddy 授权</button>
-      <button class="tab" data-tab="cookie">Cookie / 令牌导入</button>
+  <section class="page on" id="page-overview">
+    <div class="top">
+      <div><h1>签到概览</h1><p>账号数量、今日执行结果与最近一次签到</p></div>
+      <div class="row"><button class="btn" id="runAll">全部立即签到</button></div>
     </div>
+    <div class="grid">
+      <div class="stat c1"><div class="k">账号总数</div><div class="n" id="stTotal">0</div><div class="s" id="stEnabled">启用 0</div></div>
+      <div class="stat c2"><div class="k">今日成功</div><div class="n" id="stOk">0</div><div class="s">今日 0 点起</div></div>
+      <div class="stat c3"><div class="k">今日失败</div><div class="n" id="stBad">0</div><div class="s">需要关注</div></div>
+      <div class="stat"><div class="k">最近执行</div><div class="n" style="font-size:15px" id="stLast">-</div><div class="s" id="stLastS">尚无记录</div></div>
+    </div>
+    <div class="card">
+      <div class="row between"><h2 style="margin:0">快捷入口<em>按需跳转</em></h2></div>
+      <div class="quick">
+        <button class="btn ghost" data-go="page-connect">添加 / 管理账号</button>
+        <button class="btn ghost" data-go="page-logs">查看签到日志</button>
+        <button class="btn ghost" data-go="page-audit">查看操作审计</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="page" id="page-connect">
+    <div class="top"><div><h1>账号接入</h1><p>手机号验证码登录、WorkBuddy 授权或手工导入凭证</p></div></div>
+    <div class="card">
+      <h2>添加账号<em>手机号验证码 / 授权链接 / 手工导入</em></h2>
+      <div class="tabs">
+        <button class="tab active" data-tab="phone">手机号登录（推荐）</button>
+        <button class="tab" data-tab="oauth">WorkBuddy 授权</button>
+        <button class="tab" data-tab="cookie">Cookie / 令牌导入</button>
+      </div>
 
     <div id="pane-phone">
       <div class="hint">在控制台内直接打开<b>官方登录页</b>：输入手机号 → 点「下一步 / 获取验证码」→ 填写收到的短信验证码 → 登录成功后自动保存会话，无需再手工复制 Cookie。</div>
@@ -802,26 +822,32 @@ summary{cursor:pointer;color:#7fd8e6;font-size:12.5px}
       </details>
       <div class="row mt"><button class="btn" id="ckSave">保存账号</button><span class="mono" id="ckMsg"></span></div>
     </div>
-  </div>
+    </div>
 
-  <div class="card">
-    <div class="row between"><h2 style="margin:0">账号列表<em>凭证脱敏展示</em></h2></div>
-    <table style="margin-top:12px"><thead><tr><th>ID</th><th>平台</th><th>备注</th><th>接入方式</th><th>最近状态</th><th>最近结果</th><th>最近时间</th><th style="text-align:right">操作</th></tr></thead>
-    <tbody id="accBody"></tbody></table>
-    <div class="empty" id="accEmpty" style="display:none">还没有账号，先在上面添加一个。</div>
-  </div>
+    <div class="card">
+      <div class="row between"><h2 style="margin:0">账号列表<em>凭证脱敏展示</em></h2></div>
+      <table style="margin-top:12px"><thead><tr><th>ID</th><th>平台</th><th>备注</th><th>接入方式</th><th>最近状态</th><th>最近结果</th><th>最近时间</th><th style="text-align:right">操作</th></tr></thead>
+      <tbody id="accBody"></tbody></table>
+      <div class="empty" id="accEmpty" style="display:none">还没有账号，先在上面添加一个。</div>
+    </div>
+  </section>
 
-  <div class="card" id="sec-logs">
-    <div class="row between"><h2 style="margin:0">签到日志<em>最近 200 条</em></h2><select id="logFilter"><option value="">全部账号</option></select></div>
-    <table style="margin-top:12px"><thead><tr><th>时间</th><th>状态</th><th>结果</th><th>额度</th><th>详情</th></tr></thead>
-    <tbody id="runBody"></tbody></table>
-  </div>
+  <section class="page" id="page-logs">
+    <div class="top"><div><h1>签到日志</h1><p>最近 200 条执行记录，可按账号筛选</p></div></div>
+    <div class="card">
+      <div class="row between"><h2 style="margin:0">执行记录<em>最近 200 条</em></h2><select id="logFilter"><option value="">全部账号</option></select></div>
+      <table style="margin-top:12px"><thead><tr><th>时间</th><th>状态</th><th>结果</th><th>额度</th><th>详情</th></tr></thead>
+      <tbody id="runBody"></tbody></table>
+    </div>
+  </section>
 
-  <div class="card" id="sec-audit">
-    <h2>操作审计<em>登录、改密、账号与签到操作</em></h2>
-    <table><thead><tr><th>时间</th><th>用户</th><th>来源 IP</th><th>动作</th><th>对象</th><th>结果</th></tr></thead>
-    <tbody id="auditBody"></tbody></table>
-  </div>
+  <section class="page" id="page-audit">
+    <div class="top"><div><h1>操作审计</h1><p>登录、改密、账号与签到操作留痕</p></div></div>
+    <div class="card">
+      <table><thead><tr><th>时间</th><th>用户</th><th>来源 IP</th><th>动作</th><th>对象</th><th>结果</th></tr></thead>
+      <tbody id="auditBody"></tbody></table>
+    </div>
+  </section>
 </div>
 
 <div class="modal" id="pwdModal"><div class="box">
@@ -832,6 +858,17 @@ summary{cursor:pointer;color:#7fd8e6;font-size:12.5px}
   <div class="msg" id="pwdMsg"></div>
   <div class="modal-foot"><button class="btn" id="pwdSave">保存</button><button class="btn ghost" id="pwdCancel">取消</button></div>
 </div></div>
+
+<div class="modal" id="editModal"><div class="box">
+  <h2 style="margin-top:0">编辑账号</h2>
+  <div style="font-size:12px;color:#61718a;margin-bottom:10px" id="edWho">-</div>
+  <input id="edLabel" placeholder="备注名" style="width:100%;margin-bottom:9px">
+  <input id="edNote" placeholder="备注（可选）" style="width:100%">
+  <div class="msg" id="edMsg"></div>
+  <div class="modal-foot"><button class="btn" id="edSave">保存</button><button class="btn ghost" id="edCancel">取消</button></div>
+</div></div>
+
+<div class="toast" id="toast"></div>
 
 <div class="modal" id="bwModal"><div class="box wide">
   <div class="row between"><h2 style="margin:0">手机号登录 · 官方页面</h2><button class="btn ghost sm" id="bwCancel">关闭</button></div>
@@ -868,6 +905,20 @@ async function api(url,opts){
   if(!j.ok)throw new Error(j.error||'请求失败');return j;
 }
 function platName(p){return p==='doubao'?'豆包':'WorkBuddy'}
+function methodName(m){return {sms:'手机号',cookie:'Cookie',token:'令牌',upstream:'复用凭证',oauth:'授权'}[m]||m}
+function actName(a){return {
+  login_success:'登录成功',login_fail:'登录失败',logout:'退出登录',password_change:'修改密码',
+  account_add:'新增账号',account_update:'编辑账号',account_toggle:'启停账号',account_delete:'删除账号',
+  manual_run:'手动签到',run_all:'批量签到',csrf_fail:'CSRF 拦截',
+  browser_start:'打开登录页',oauth_start:'发起授权',oauth_done:'授权完成'
+}[a]||a}
+var toastTimer=null;
+function toast(msg,ok){
+  var el=document.getElementById('toast');
+  el.textContent=msg;el.className='toast show'+(ok?'':' bad');
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(function(){el.className='toast'+(ok?'':' bad')},3200);
+}
 function tagCls(st){return ['签到成功','今日已签到'].indexOf(st)>=0?'ok':(st?'bad':'muted')}
 function fmtTs(ts){return ts?new Date(ts*1000).toLocaleString('zh-CN',{hour12:false}):'-'}
 
@@ -880,10 +931,10 @@ async function loadAccounts(){
     var tr=document.createElement('tr');
     var st=a.last_status||'-';
     tr.innerHTML='<td class="mono">#'+a.id+'</td><td>'+platName(a.platform)+'</td><td>'+esc(a.label)+'</td>'
-      +'<td class="mono">'+esc(a.method)+'</td>'
+      +'<td class="mono">'+esc(methodName(a.method))+'</td>'
       +'<td><span class="tag '+tagCls(a.last_status)+'">'+esc(st)+'</span></td>'
       +'<td class="mono">'+esc(a.last_summary||'-')+'</td>'
-      +'<td class="mono">'+fmtTs(a.last_run_at)+'</td>'
+      +'<td class="mono nw">'+fmtTs(a.last_run_at)+'</td>'
       +'<td style="text-align:right;white-space:nowrap">'
       +'<button class="btn ghost sm" data-act="run" data-id="'+a.id+'">签到</button> '
       +'<button class="btn ghost sm" data-act="update" data-id="'+a.id+'">编辑</button> '
@@ -913,9 +964,9 @@ async function loadRuns(){
   j.runs.forEach(function(r){
     if(r.started_at*1000>=today.getTime()){if(r.ok)okc++;else badc++}
     var tr=document.createElement('tr');
-    tr.innerHTML='<td class="mono">'+fmtTs(r.started_at)+'</td>'
+    tr.innerHTML='<td class="mono nw">'+fmtTs(r.started_at)+'</td>'
       +'<td><span class="tag '+(r.ok?'ok':'bad')+'">'+esc(r.status)+'</span></td>'
-      +'<td>'+esc(r.summary)+'</td><td class="mono">'+esc(r.credits||'-')+'</td>'
+      +'<td>'+esc(r.summary)+'</td><td class="mono nw">'+esc(r.credits||'-')+'</td>'
       +'<td>'+(r.detail?'<div class="detail">'+esc(r.detail)+'</div>':'-')+'</td>';
     tb.appendChild(tr);
   });
@@ -928,32 +979,63 @@ async function loadAudit(){
   var tb=document.getElementById('auditBody');tb.innerHTML='';
   j.audit.forEach(function(a){
     var tr=document.createElement('tr');
-    tr.innerHTML='<td class="mono">'+fmtTs(a.ts)+'</td><td>'+esc(a.username||'-')+'</td>'
-      +'<td class="mono">'+esc(a.ip||'-')+'</td><td>'+esc(a.action)+'</td>'
-      +'<td class="mono">'+esc(a.target||'-')+'</td><td>'+esc(a.result||'-')+'</td>';
+    tr.innerHTML='<td class="mono nw">'+fmtTs(a.ts)+'</td><td>'+esc(a.username||'-')+'</td>'
+      +'<td class="mono nw">'+esc(a.ip||'-')+'</td><td>'+esc(actName(a.action))+'</td>'
+      +'<td class="mono">'+esc(a.target||'-')+'</td>'
+      +'<td><span class="tag '+(a.result==='ok'?'ok':'bad')+'">'+esc(a.result==='ok'?'成功':(a.result||'-'))+'</span></td>';
     tb.appendChild(tr);
   });
 }
 
 async function act(a,id){
   if(a==='delete'&&!confirm('确认删除该账号及其日志？'))return;
-  if(a==='update'){
-    var cur=accounts.filter(function(x){return x.id===id})[0];
-    var label=prompt('备注名',cur.label);if(label===null)return;
-    var note=prompt('备注（可选）',cur.note||'');if(note===null)return;
-    await api('/api/accounts/'+id+'/update',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({label:label,note:note})});
-  }else{
-    await api('/api/accounts/'+id+'/'+a,{method:'POST'});
-  }
+  if(a==='update'){openEdit(id);return}
+  try{
+    if(a==='run'){
+      var j=await api('/api/accounts/'+id+'/run',{method:'POST'});
+      var r=j.result||{};
+      toast((r.status||'已执行')+(r.summary?(' · '+r.summary):''), !!r.ok);
+    }else if(a==='toggle'){
+      await api('/api/accounts/'+id+'/toggle',{method:'POST'});
+      toast('已切换账号状态',true);
+    }else if(a==='delete'){
+      await api('/api/accounts/'+id+'/delete',{method:'POST'});
+      toast('账号已删除',true);
+    }
+  }catch(e){toast(e.message,false)}
   loadAccounts();loadRuns();loadAudit();
 }
 
+var ed={id:null};
+function openEdit(id){
+  var cur=accounts.filter(function(x){return x.id===id})[0];if(!cur)return;
+  ed.id=id;
+  document.getElementById('edWho').textContent='#'+cur.id+' · '+platName(cur.platform)+' · '+cur.label;
+  document.getElementById('edLabel').value=cur.label||'';
+  document.getElementById('edNote').value=cur.note||'';
+  document.getElementById('edMsg').textContent='';
+  document.getElementById('editModal').classList.add('show');
+  document.getElementById('edLabel').focus();
+}
+document.getElementById('edCancel').onclick=function(){document.getElementById('editModal').classList.remove('show')};
+document.getElementById('edSave').onclick=async function(){
+  if(!ed.id)return;
+  var label=document.getElementById('edLabel').value.trim();
+  if(!label){document.getElementById('edMsg').style.color='#ffa8b4';document.getElementById('edMsg').textContent='备注名不能为空';return}
+  try{
+    await api('/api/accounts/'+ed.id+'/update',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({label:label,note:document.getElementById('edNote').value})});
+    document.getElementById('editModal').classList.remove('show');
+    toast('已保存账号 #'+ed.id,true);loadAccounts();loadRuns();loadAudit();
+  }catch(e){document.getElementById('edMsg').style.color='#ffa8b4';document.getElementById('edMsg').textContent=e.message}
+};
+
 document.getElementById('runAll').onclick=async function(){
-  this.disabled=true;
+  var btn=this;btn.disabled=true;btn.textContent='执行中…';
   try{var j=await api('/api/run/all',{method:'POST'});
-    alert('执行完成：'+j.results.map(function(r){return platName(r.platform)+'/'+r.status}).join('；'));
+    toast('执行完成：'+j.results.map(function(r){return platName(r.platform)+'/'+r.status}).join('；'),true);
     loadAccounts();loadRuns();loadAudit();
-  }catch(e){alert(e.message)}finally{this.disabled=false}
+  }catch(e){toast(e.message,false)}finally{btn.disabled=false;btn.textContent='全部立即签到'}
 };
 document.getElementById('logFilter').onchange=loadRuns;
 
@@ -965,12 +1047,14 @@ document.querySelectorAll('.tab').forEach(function(t){t.onclick=function(){
   });
 }});
 
-document.querySelectorAll('.nav a').forEach(function(a){a.onclick=function(){
-  document.querySelectorAll('.nav a').forEach(function(x){x.classList.remove('active')});
-  a.classList.add('active');
-  var el=document.getElementById(a.dataset.sec);
-  if(el)el.scrollIntoView({behavior:'smooth',block:'start'});
-}});
+function showPage(id){
+  document.querySelectorAll('.page').forEach(function(p){p.classList.toggle('on',p.id===id)});
+  document.querySelectorAll('.nav a').forEach(function(a){a.classList.toggle('active',a.dataset.sec===id)});
+  if(location.hash.slice(1)!==id)history.replaceState(null,'','#'+id);
+}
+document.querySelectorAll('.nav a').forEach(function(a){a.onclick=function(){showPage(a.dataset.sec)}});
+document.querySelectorAll('[data-go]').forEach(function(b){b.onclick=function(){showPage(b.dataset.go)}});
+if(location.hash&&document.getElementById(location.hash.slice(1)))showPage(location.hash.slice(1));
 
 document.getElementById('btnOut').onclick=function(){location.href='/logout'};
 
